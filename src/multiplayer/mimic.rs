@@ -50,6 +50,7 @@ pub fn skill_from_resolved_player(p: &ResolvedPlayer) -> SkillProfile {
         preferred_mods: 0,
         can_fail: true,
         adaptive: false,
+        playstyle: crate::multiplayer::bot::Playstyle::Balanced,
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::multiplayer::bot::SkillProfile;
+use crate::multiplayer::bot::{Playstyle, SkillProfile};
 use crate::multiplayer::match_state::WinCondition;
 use crate::packets::ScoreFrame;
 use crate::types::mods::Mods;
@@ -79,11 +79,16 @@ impl Rng {
 struct SimObject {
     time_ms: i32,
     local_sr: f64,
+    density_ratio: f64,
+    spacing_ratio: f64,
+    combo_gain: u16,
+    is_slider: bool,
 }
 
 struct ParsedSimMap {
     objects: Vec<SimObject>,
     overall_sr: f64,
+    max_combo: usize,
     od: f64,
     hp: f64,
     diff_multiplier: f64,
@@ -142,6 +147,7 @@ fn analyze_beatmap(osu_bytes: &[u8], mode: u8, effective_mods: u32) -> Option<Pa
 
     let diff = rosu_pp::Difficulty::new().lazer(false).mods(effective_mods).calculate(&beatmap);
     let overall_sr = diff.stars().max(0.5);
+    let diff_max_combo = diff.max_combo() as usize;
 
     let mods = Mods::from_bits_truncate(effective_mods);
     let mut od = beatmap.od as f64;
@@ -158,20 +164,25 @@ fn analyze_beatmap(osu_bytes: &[u8], mode: u8, effective_mods: u32) -> Option<Pa
     }
 
     let n = beatmap.hit_objects.len();
-    let raw_objs: Vec<(i32, f32, f32)> = beatmap
+    let raw_objs: Vec<(i32, f32, f32, bool)> = beatmap
         .hit_objects
         .iter()
         .map(|ho| {
-            let end_ms = match &ho.kind {
-                rosu_pp::model::hit_object::HitObjectKind::Spinner(sp) => ho.start_time + sp.duration.max(0.0),
-                rosu_pp::model::hit_object::HitObjectKind::Hold(h) => ho.start_time + h.duration.max(0.0),
-                _ => ho.start_time,
+            let (end_ms, is_slider) = match &ho.kind {
+                rosu_pp::model::hit_object::HitObjectKind::Slider(_) => (ho.start_time, true),
+                rosu_pp::model::hit_object::HitObjectKind::Spinner(sp) => (ho.start_time + sp.duration.max(0.0), false),
+                rosu_pp::model::hit_object::HitObjectKind::Hold(h) => (ho.start_time + h.duration.max(0.0), true),
+                _ => (ho.start_time, false),
             };
-            (end_ms.round() as i32, ho.pos.x, ho.pos.y)
+            (end_ms.round() as i32, ho.pos.x, ho.pos.y, is_slider)
         })
         .collect();
 
-    // Compute local intensity per object using density (within ±750ms) and jump distance
+    let slider_count = raw_objs.iter().filter(|o| o.3).count();
+    let extra_combo = diff_max_combo.saturating_sub(n);
+
+    let mut densities = Vec::with_capacity(n);
+    let mut spacings = Vec::with_capacity(n);
     let mut raw_weights = Vec::with_capacity(n);
     let mut left = 0usize;
     let mut right = 0usize;
@@ -192,18 +203,42 @@ fn analyze_beatmap(osu_bytes: &[u8], mode: u8, effective_mods: u32) -> Option<Pa
         } else {
             0.0
         };
+        densities.push(density);
+        spacings.push(spacing);
         raw_weights.push(density + spacing * 0.35);
     }
 
+    let mean_density = (densities.iter().sum::<f64>() / n as f64).max(1.0);
+    let mean_spacing = (spacings.iter().sum::<f64>() / n as f64).max(1.0);
     let mean_weight = (raw_weights.iter().sum::<f64>() / n as f64).max(1.0);
+
+    let mut distributed_extra = 0usize;
+    let mut seen_sliders = 0usize;
     let objects = raw_objs
         .into_iter()
-        .zip(raw_weights)
-        .map(|((time_ms, _, _), w)| {
-            let ratio = (w / mean_weight).clamp(0.55, 1.55);
+        .enumerate()
+        .map(|(i, (time_ms, _, _, is_slider))| {
+            let ratio = (raw_weights[i] / mean_weight).clamp(0.55, 1.55);
+            let mut combo_gain = 1u16;
+            if is_slider && slider_count > 0 && extra_combo > 0 {
+                seen_sliders += 1;
+                let target_cum = (extra_combo * seen_sliders) / slider_count;
+                let add = target_cum.saturating_sub(distributed_extra);
+                distributed_extra = target_cum;
+                combo_gain = combo_gain.saturating_add(add.min(u16::MAX as usize - 1) as u16);
+            } else if slider_count == 0 && extra_combo > 0 {
+                let target_cum = (extra_combo * (i + 1)) / n;
+                let add = target_cum.saturating_sub(distributed_extra);
+                distributed_extra = target_cum;
+                combo_gain = combo_gain.saturating_add(add.min(u16::MAX as usize - 1) as u16);
+            }
             SimObject {
                 time_ms,
                 local_sr: (overall_sr * ratio).max(0.3),
+                density_ratio: (densities[i] / mean_density).clamp(0.4, 2.2),
+                spacing_ratio: (spacings[i] / mean_spacing).clamp(0.4, 2.2),
+                combo_gain,
+                is_slider,
             }
         })
         .collect();
@@ -213,6 +248,7 @@ fn analyze_beatmap(osu_bytes: &[u8], mode: u8, effective_mods: u32) -> Option<Pa
     Some(ParsedSimMap {
         objects,
         overall_sr,
+        max_combo: diff_max_combo.max(n),
         od,
         hp,
         diff_multiplier,
@@ -228,18 +264,24 @@ fn fallback_map(hint: FallbackMapHint) -> ParsedSimMap {
     let objects = (0..count)
         .map(|i| {
             let progress = if count > 1 { i as f64 / (count - 1) as f64 } else { 1.0 };
-            // Gentle diffspike around 65% of the song
             let spike = 0.8 + 0.5 * (-((progress - 0.65) / 0.15).powi(2)).exp();
+            let is_slider = i % 3 == 0;
             SimObject {
                 time_ms: start_ms + (progress * span_ms).round() as i32,
                 local_sr: (fallback_sr * spike).max(0.5),
+                density_ratio: spike,
+                spacing_ratio: spike,
+                combo_gain: if is_slider { 2 } else { 1 },
+                is_slider,
             }
         })
         .collect();
 
+    let max_combo: usize = count + (count + 2) / 3;
     ParsedSimMap {
         objects,
         overall_sr: fallback_sr,
+        max_combo,
         od: hint.od.clamp(0.0, 10.0),
         hp: hint.hp.clamp(0.0, 10.0),
         diff_multiplier: ((hint.hp + hint.od + 4.0) / 3.0).clamp(1.0, 10.0).round(),
@@ -306,9 +348,9 @@ pub fn simulate_bot(
     let mut last_emit_t: Option<i32> = None;
     let mut prev_t: i32 = map.objects.first().map(|o| o.time_ms).unwrap_or(0);
 
-    // Precompute max possible combo-sum for ScoreV2 combo portion
-    let max_combo_sum = (total_objects as f64) * ((total_objects as f64) + 1.0) / 2.0;
+    let max_combo_sum = (map.max_combo as f64) * ((map.max_combo as f64) + 1.0) / 2.0;
     let mut v2_combo_sum: f64 = 0.0;
+    let has_dt_nc = mods.intersects(Mods::DOUBLETIME | Mods::NIGHTCORE);
 
     for (idx, obj) in map.objects.iter().enumerate() {
         let dt_sec = ((obj.time_ms - prev_t).max(0) as f64) / 1000.0;
@@ -316,18 +358,46 @@ pub fn simulate_bot(
 
         miss_heat *= (-dt_sec / 0.55).exp();
 
-        let drain = (map.hp * 1.15 * dt_sec.min(1.0)).max(0.0);
+        let mode_drain_mult = match mode {
+            1 => 0.85,
+            2 => 0.90,
+            _ => 1.0,
+        };
+        let drain = (map.hp * 1.15 * mode_drain_mult * dt_sec.min(1.0)).max(0.0);
         hp = (hp - drain).clamp(0.0, 200.0);
 
         let t_sec = (obj.time_ms as f64) / 1000.0;
         let focus_wave = (t_sec * focus_freq + focus_phase).sin();
         let focus_pressure_mult = 1.0 - focus_wave * (0.09 * (1.1 - consistency * 0.6));
 
-        let pressure = ((obj.local_sr / eff_target_sr) * focus_pressure_mult).max(0.1);
+        let style_pressure_mult = match skill.playstyle {
+            Playstyle::Balanced => 1.0,
+            Playstyle::Aim => {
+                let jump_bonus = if obj.spacing_ratio > 1.1 { 0.84 } else { 1.0 };
+                let stream_pen = if obj.density_ratio > 1.25 { 1.16 } else { 1.0 };
+                jump_bonus * stream_pen
+            }
+            Playstyle::Stream => {
+                let stream_bonus = if obj.density_ratio > 1.15 { 0.84 } else { 1.0 };
+                let jump_pen = if obj.spacing_ratio > 1.25 { 1.16 } else { 1.0 };
+                stream_bonus * jump_pen
+            }
+            Playstyle::Acc => if obj.local_sr / eff_target_sr > 1.15 { 1.06 } else { 0.98 },
+            Playstyle::HardRock => 0.96,
+            Playstyle::Speed => {
+                if has_dt_nc || obj.density_ratio > 1.2 {
+                    0.86
+                } else {
+                    1.02
+                }
+            }
+        };
+
+        let pressure = ((obj.local_sr / eff_target_sr) * focus_pressure_mult * style_pressure_mult).max(0.1);
         let progress = idx as f64 / total_objects as f64;
 
         let excess = (pressure - 0.98).max(0.0);
-        let choke_boost = if progress > 0.65 && current_combo as f64 > (total_objects as f64 * 0.40) {
+        let choke_boost = if progress > 0.65 && current_combo as f64 > (map.max_combo as f64 * 0.35) {
             choke * 0.022 * pressure
         } else {
             0.0
@@ -338,20 +408,36 @@ pub fn simulate_bot(
             p_miss *= 0.20;
         }
 
-        let od_factor = 0.75 + (map.od / 10.0) * 0.5;
+        let style_od_mult = match skill.playstyle {
+            Playstyle::HardRock => 0.78,
+            Playstyle::Acc => 0.60,
+            _ => 1.0,
+        };
+        let od_factor = (0.75 + (map.od / 10.0) * 0.5) * style_od_mult;
         let acc_error = (1.0 - base_acc).max(0.002) * od_factor * (0.60 + 0.55 * pressure + 0.25 * miss_heat);
         let p_100 = (acc_error * 1.15).clamp(0.0, (1.0 - p_miss).max(0.0) * 0.85);
-        let p_50 = (acc_error * 0.22 * (1.2 - consistency * 0.6)).clamp(0.0, (1.0 - p_miss - p_100).max(0.0));
+        // Taiko has no 50 judgement (only 300/100/Miss)
+        let p_50 = if mode == 1 {
+            0.0
+        } else {
+            (acc_error * 0.22 * (1.2 - consistency * 0.6)).clamp(0.0, (1.0 - p_miss - p_100).max(0.0))
+        };
 
         let roll = rng.next_f64();
         let mut failed_now = false;
+        let combo_gain = obj.combo_gain.max(1);
+        let slider_tick_bonus = if mode == 0 && obj.is_slider {
+            10.0 * (combo_gain.saturating_sub(1) as f64) + 30.0
+        } else {
+            0.0
+        };
 
         if roll < p_miss {
             nmiss = nmiss.saturating_add(1);
             current_combo = 0;
             perfect = false;
             miss_heat = (miss_heat + 0.32).min(1.2);
-            hp = (hp - (8.0 + map.hp * 2.4)).max(0.0);
+            hp = (hp - (8.0 + map.hp * 2.4 * mode_drain_mult)).max(0.0);
             if mode == 3 {
                 mania_bonus = (mania_bonus - 44.0).clamp(0.0, 100.0);
             }
@@ -364,7 +450,7 @@ pub fn simulate_bot(
             }
         } else if roll < p_miss + p_50 {
             n50 = n50.saturating_add(1);
-            current_combo = current_combo.saturating_add(1);
+            current_combo = current_combo.saturating_add(combo_gain);
             max_combo = max_combo.max(current_combo);
             if has_pf && skill.can_fail && !has_nf {
                 failed_now = true;
@@ -376,19 +462,33 @@ pub fn simulate_bot(
                 hp = (hp + 1.2).min(200.0);
             }
             let hit_val = 50.0;
-            score_v1 += hit_val + (hit_val * ((current_combo.saturating_sub(1) as f64) * map.diff_multiplier * mod_mult) / 25.0);
-            v2_combo_sum += current_combo as f64;
+            score_v1 += hit_val
+                + slider_tick_bonus
+                + (hit_val * ((current_combo.saturating_sub(1) as f64) * map.diff_multiplier * mod_mult) / 25.0);
+            v2_combo_sum += (current_combo as f64) * (combo_gain as f64);
             if mode == 3 {
                 mania_bonus = (mania_bonus - 24.0).clamp(0.0, 100.0);
                 mania_score += (500_000.0 * mod_mult / total_objects as f64) * (50.0 / 320.0)
                     + (500_000.0 * mod_mult / total_objects as f64) * (4.0 * mania_bonus.sqrt() / 320.0);
             }
         } else if roll < p_miss + p_50 + p_100 {
-            n100 = n100.saturating_add(1);
-            if mode == 3 && rng.next_f64() < 0.5 {
+            if mode == 3 && rng.next_f64() < 0.60 {
                 nkatu = nkatu.saturating_add(1);
+            } else {
+                n100 = n100.saturating_add(1);
             }
-            current_combo = current_combo.saturating_add(1);
+            // Occasional realistic sliderbreak on hard sliders (combo breaks without adding a miss)
+            let sb_chance = if mode == 0 && obj.is_slider && pressure > 1.05 {
+                ((pressure - 1.0) * 0.14 * (1.2 - consistency * 0.5)).clamp(0.0, 0.25)
+            } else {
+                0.0
+            };
+            if sb_chance > 0.0 && rng.next_f64() < sb_chance {
+                current_combo = 1;
+                perfect = false;
+            } else {
+                current_combo = current_combo.saturating_add(combo_gain);
+            }
             max_combo = max_combo.max(current_combo);
             if has_pf && skill.can_fail && !has_nf {
                 failed_now = true;
@@ -400,15 +500,18 @@ pub fn simulate_bot(
                 hp = (hp + (3.5 - map.hp * 0.15).max(1.2)).min(200.0);
             }
             let hit_val = 100.0;
-            score_v1 += hit_val + (hit_val * ((current_combo.saturating_sub(1) as f64) * map.diff_multiplier * mod_mult) / 25.0);
-            v2_combo_sum += current_combo as f64;
+            score_v1 += hit_val
+                + slider_tick_bonus
+                + (hit_val * ((current_combo.saturating_sub(1) as f64) * map.diff_multiplier * mod_mult) / 25.0);
+            v2_combo_sum += (current_combo as f64) * (combo_gain as f64);
             if mode == 3 {
                 mania_bonus = (mania_bonus - 8.0).clamp(0.0, 100.0);
                 mania_score += (500_000.0 * mod_mult / total_objects as f64) * (100.0 / 320.0)
                     + (500_000.0 * mod_mult / total_objects as f64) * (8.0 * mania_bonus.sqrt() / 320.0);
             }
         } else {
-            if mode == 3 && rng.next_f64() < (0.55 + 0.35 * consistency) {
+            let mania_max_ratio = (0.50 + 0.38 * consistency + if skill.playstyle == Playstyle::Acc { 0.08 } else { 0.0 }).clamp(0.4, 0.96);
+            if mode == 3 && rng.next_f64() < mania_max_ratio {
                 ngeki = ngeki.saturating_add(1);
                 mania_bonus = (mania_bonus + 2.0).clamp(0.0, 100.0);
                 mania_score += (500_000.0 * mod_mult / total_objects as f64)
@@ -421,12 +524,14 @@ pub fn simulate_bot(
                         + (500_000.0 * mod_mult / total_objects as f64) * (32.0 * mania_bonus.sqrt() / 320.0);
                 }
             }
-            current_combo = current_combo.saturating_add(1);
+            current_combo = current_combo.saturating_add(combo_gain);
             max_combo = max_combo.max(current_combo);
             hp = (hp + (6.5 - map.hp * 0.25).max(2.5)).min(200.0);
             let hit_val = 300.0;
-            score_v1 += hit_val + (hit_val * ((current_combo.saturating_sub(1) as f64) * map.diff_multiplier * mod_mult) / 25.0);
-            v2_combo_sum += current_combo as f64;
+            score_v1 += hit_val
+                + slider_tick_bonus
+                + (hit_val * ((current_combo.saturating_sub(1) as f64) * map.diff_multiplier * mod_mult) / 25.0);
+            v2_combo_sum += (current_combo as f64) * (combo_gain as f64);
         }
 
         let is_last = idx + 1 == map.objects.len();
@@ -810,6 +915,7 @@ mod tests {
             preferred_mods: 0,
             can_fail: false,
             adaptive: false,
+            playstyle: Playstyle::Balanced,
         };
         let high_skill = SkillProfile {
             target_sr: 9.0,
@@ -819,6 +925,7 @@ mod tests {
             preferred_mods: 0,
             can_fail: false,
             adaptive: false,
+            playstyle: Playstyle::Balanced,
         };
 
         let low_res = simulate_bot(Some(&map), None, &low_skill, 0, 0, WinCondition::Score, 1, 1_000_000_001, 42, 0);
@@ -851,6 +958,7 @@ mod tests {
             preferred_mods: 0,
             can_fail: false,
             adaptive: false,
+            playstyle: Playstyle::Balanced,
         };
 
         // ScoreV2 stays <= 1,000,000
@@ -893,6 +1001,7 @@ mod tests {
             preferred_mods: 0,
             can_fail: true,
             adaptive: false,
+            playstyle: Playstyle::Balanced,
         };
 
         let res_fail = simulate_bot(Some(&hard_map), None, &weak, 0, 0, WinCondition::Score, 1, 1_000_000_001, 123, 0);
@@ -957,5 +1066,32 @@ mod tests {
         assert_eq!(last.max_combo, 95);
         assert_eq!(last.total_score, 2_345_678);
         assert!(!last.perfect);
+    }
+
+    #[test]
+    fn test_taiko_zero_50s_and_playstyle_acc_advantage() {
+        let map = sample_osu_map(4.0, 90, 180, 120);
+        let taiko_skill = SkillProfile {
+            can_fail: false,
+            ..SkillProfile::default()
+        };
+        let taiko_res = simulate_bot(Some(&map), None, &taiko_skill, 1, 0, WinCondition::Score, 1, 1_000_000_001, 42, 0);
+        assert_eq!(taiko_res.timeline.last().unwrap().n50, 0, "Taiko must never emit 50s");
+
+        let balanced = SkillProfile {
+            target_sr: 6.0,
+            accuracy_mean: 96.0,
+            consistency: 0.75,
+            can_fail: false,
+            playstyle: Playstyle::Balanced,
+            ..SkillProfile::default()
+        };
+        let acc_style = SkillProfile {
+            playstyle: Playstyle::Acc,
+            ..balanced.clone()
+        };
+        let r_bal = simulate_bot(Some(&map), None, &balanced, 0, 0, WinCondition::Score, 1, 1_000_000_001, 100, 0);
+        let r_acc = simulate_bot(Some(&map), None, &acc_style, 0, 0, WinCondition::Score, 1, 1_000_000_001, 100, 0);
+        assert!(r_acc.timeline.last().unwrap().n300 >= r_bal.timeline.last().unwrap().n300);
     }
 }

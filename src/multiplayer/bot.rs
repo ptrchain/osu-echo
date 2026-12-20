@@ -2,6 +2,42 @@ use crate::types::mods::Mods;
 use crate::types::player::Player;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Playstyle {
+    #[default]
+    Balanced,
+    Aim,
+    Stream,
+    Acc,
+    HardRock,
+    Speed,
+}
+
+impl Playstyle {
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "balanced" | "all" | "normal" => Some(Self::Balanced),
+            "aim" | "jump" | "jumps" => Some(Self::Aim),
+            "stream" | "streams" | "stamina" => Some(Self::Stream),
+            "acc" | "accuracy" | "hd" => Some(Self::Acc),
+            "hr" | "hardrock" | "precision" => Some(Self::HardRock),
+            "dt" | "speed" | "dtfarmer" => Some(Self::Speed),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::Aim => "Aim",
+            Self::Stream => "Stream",
+            Self::Acc => "Acc",
+            Self::HardRock => "HR",
+            Self::Speed => "Speed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkillProfile {
     pub target_sr: f64,
@@ -11,6 +47,7 @@ pub struct SkillProfile {
     pub preferred_mods: u32,
     pub can_fail: bool,
     pub adaptive: bool,
+    pub playstyle: Playstyle,
 }
 
 impl Default for SkillProfile {
@@ -23,6 +60,7 @@ impl Default for SkillProfile {
             preferred_mods: 0,
             can_fail: true,
             adaptive: false,
+            playstyle: Playstyle::Balanced,
         }
     }
 }
@@ -77,6 +115,7 @@ impl BotProfile {
                     preferred_mods: 0,
                     can_fail: true,
                     adaptive: false,
+                    playstyle: Playstyle::Balanced,
                 },
             ),
             "5digit" => (
@@ -91,6 +130,7 @@ impl BotProfile {
                     preferred_mods: 0,
                     can_fail: true,
                     adaptive: false,
+                    playstyle: Playstyle::Balanced,
                 },
             ),
             "4digit" => (
@@ -105,6 +145,7 @@ impl BotProfile {
                     preferred_mods: 0,
                     can_fail: true,
                     adaptive: false,
+                    playstyle: Playstyle::Balanced,
                 },
             ),
             "3digit" => (
@@ -119,6 +160,7 @@ impl BotProfile {
                     preferred_mods: 0,
                     can_fail: true,
                     adaptive: false,
+                    playstyle: Playstyle::Balanced,
                 },
             ),
             "2digit" => (
@@ -133,6 +175,7 @@ impl BotProfile {
                     preferred_mods: 0,
                     can_fail: true,
                     adaptive: false,
+                    playstyle: Playstyle::Balanced,
                 },
             ),
             "1digit" => (
@@ -147,6 +190,82 @@ impl BotProfile {
                     preferred_mods: 0,
                     can_fail: true,
                     adaptive: false,
+                    playstyle: Playstyle::Balanced,
+                },
+            ),
+            "aim" => (
+                "AimBot",
+                12_000,
+                6_400,
+                SkillProfile {
+                    target_sr: 6.2,
+                    accuracy_mean: 96.8,
+                    consistency: 0.74,
+                    choke_tendency: 0.24,
+                    preferred_mods: 0,
+                    can_fail: true,
+                    adaptive: false,
+                    playstyle: Playstyle::Aim,
+                },
+            ),
+            "stream" => (
+                "StreamBot",
+                8_500,
+                7_100,
+                SkillProfile {
+                    target_sr: 6.3,
+                    accuracy_mean: 98.0,
+                    consistency: 0.80,
+                    choke_tendency: 0.16,
+                    preferred_mods: 0,
+                    can_fail: true,
+                    adaptive: false,
+                    playstyle: Playstyle::Stream,
+                },
+            ),
+            "acc" => (
+                "AccBot",
+                15_000,
+                5_800,
+                SkillProfile {
+                    target_sr: 5.7,
+                    accuracy_mean: 99.4,
+                    consistency: 0.88,
+                    choke_tendency: 0.14,
+                    preferred_mods: Mods::HIDDEN.bits(),
+                    can_fail: true,
+                    adaptive: false,
+                    playstyle: Playstyle::Acc,
+                },
+            ),
+            "hr" => (
+                "HRBot",
+                7_500,
+                7_400,
+                SkillProfile {
+                    target_sr: 6.4,
+                    accuracy_mean: 98.7,
+                    consistency: 0.84,
+                    choke_tendency: 0.15,
+                    preferred_mods: Mods::HARDROCK.bits(),
+                    can_fail: true,
+                    adaptive: false,
+                    playstyle: Playstyle::HardRock,
+                },
+            ),
+            "dt" | "speed" => (
+                "SpeedBot",
+                6_000,
+                7_800,
+                SkillProfile {
+                    target_sr: 6.6,
+                    accuracy_mean: 97.2,
+                    consistency: 0.76,
+                    choke_tendency: 0.22,
+                    preferred_mods: Mods::HIDDEN.bits(),
+                    can_fail: true,
+                    adaptive: false,
+                    playstyle: Playstyle::Speed,
                 },
             ),
             _ => return None,
@@ -192,6 +311,7 @@ impl BotProfile {
                 preferred_mods: 0,
                 can_fail: true,
                 adaptive: true,
+                playstyle: Playstyle::Balanced,
             }),
         }
     }

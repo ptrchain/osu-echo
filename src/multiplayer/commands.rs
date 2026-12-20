@@ -1,7 +1,7 @@
 use crate::db;
 use crate::handlers::banchobot;
 use crate::handlers::cho::safe_logout_bots;
-use crate::multiplayer::bot::{sanitize_freemod_bits, BotProfile, BotSource, SkillProfile};
+use crate::multiplayer::bot::{sanitize_freemod_bits, BotProfile, BotSource, Playstyle, SkillProfile};
 use crate::multiplayer::match_state::Team;
 use crate::packets;
 use crate::state::AppState;
@@ -82,7 +82,7 @@ fn parse_freemod_arg(raw: &str) -> u32 {
 
 pub async fn handle_mp_command(state: Arc<RwLock<AppState>>, player_name: &str, target: &str, args: &[&str]) {
     if args.is_empty() || args[0].eq_ignore_ascii_case("help") {
-        let help = "MP Bot Commands: !mp addbot <6digit..1digit|rival|custom|username> [name] [sr=X] [acc=Y] [mods=+HD] [nofail] | !mp ghost <pb|score_id|file.osr> | !mp preset <save|load|list|delete> | !mp autobalance | !mp removebot <slot|name> | !mp clearbots | !mp botskill <slot> <sr> [acc] | !mp botmods <slot> <+HDHR|NM> | !mp team <slot> <red|blue> | !mp seed <u64> | !mp abort";
+        let help = "MP Bot Commands: !mp addbot <6digit..1digit|aim|stream|acc|hr|dt|rival|custom|username> [name] [sr=X] [acc=Y] [style=S] [mods=+HD] [nofail] [adaptive] | !mp fill <preset|rival|mixed> [count] | !mp ghost <pb|score_id|file.osr> | !mp preset <save|load|list|delete> | !mp autobalance | !mp removebot <slot|name> | !mp clearbots | !mp botskill <slot> <sr> [acc] | !mp botmods <slot> <+HDHR|NM> | !mp team <slot> <red|blue> | !mp seed <u64> | !mp abort";
         banchobot::reply(&state, target, help).await;
         return;
     }
@@ -101,6 +101,7 @@ pub async fn handle_mp_command(state: Arc<RwLock<AppState>>, player_name: &str, 
 
     match sub.as_str() {
         "addbot" => handle_addbot(state, player_name, target, sub_args).await,
+        "fill" => handle_fill(state, target, sub_args).await,
         "ghost" => handle_ghost(state, player_name, target, sub_args).await,
         "preset" => handle_preset(state, target, sub_args).await,
         "autobalance" => handle_autobalance(state, target).await,
@@ -129,7 +130,10 @@ async fn handle_addbot(state: Arc<RwLock<AppState>>, player_name: &str, target: 
     }
 
     let kind = args[0].to_ascii_lowercase();
-    let is_builtin = matches!(kind.as_str(), "6digit" | "5digit" | "4digit" | "3digit" | "2digit" | "1digit" | "rival" | "custom");
+    let is_builtin = matches!(
+        kind.as_str(),
+        "6digit" | "5digit" | "4digit" | "3digit" | "2digit" | "1digit" | "aim" | "stream" | "acc" | "hr" | "dt" | "speed" | "rival" | "custom"
+    );
 
     // Resolve real osu! player outside AppState locks when not a built-in preset
     let resolved_mimic = if !is_builtin {
@@ -165,7 +169,9 @@ async fn handle_addbot(state: Arc<RwLock<AppState>>, player_name: &str, target: 
     } else {
         let synth_id = room.alloc_synthetic_bot_id();
         match kind.as_str() {
-            "6digit" | "5digit" | "4digit" | "3digit" | "2digit" | "1digit" => BotProfile::from_preset(&kind, synth_id).unwrap(),
+            "6digit" | "5digit" | "4digit" | "3digit" | "2digit" | "1digit" | "aim" | "stream" | "acc" | "hr" | "dt" | "speed" => {
+                BotProfile::from_preset(&kind, synth_id).unwrap()
+            }
             "rival" => {
                 let mut r = rival_template;
                 r.userid = synth_id;
@@ -224,6 +230,13 @@ async fn handle_addbot(state: Arc<RwLock<AppState>>, player_name: &str, target: 
                         sk.preferred_mods = m;
                     }
                 }
+                "style" => {
+                    if let Some(style) = Playstyle::from_str_opt(v) {
+                        if let BotSource::Procedural(ref mut sk) | BotSource::MimicPlayer { fallback_skill: ref mut sk, .. } = profile.source {
+                            sk.playstyle = style;
+                        }
+                    }
+                }
                 _ => {}
             }
         } else if tok.eq_ignore_ascii_case("nofail") || tok.eq_ignore_ascii_case("nf") {
@@ -274,6 +287,104 @@ async fn handle_addbot(state: Arc<RwLock<AppState>>, player_name: &str, target: 
             banchobot::reply(&state, target, msg).await;
         }
     }
+}
+
+async fn handle_fill(state: Arc<RwLock<AppState>>, target: &str, args: &[&str]) {
+    let kind = args.first().copied().unwrap_or("rival").to_ascii_lowercase();
+    let count: usize = args
+        .get(1)
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(3)
+        .clamp(1, 15);
+
+    let styles = [
+        Playstyle::Balanced,
+        Playstyle::Aim,
+        Playstyle::Stream,
+        Playstyle::Acc,
+        Playstyle::HardRock,
+        Playstyle::Speed,
+    ];
+    let mixed_presets = ["aim", "stream", "acc", "hr", "dt"];
+
+    let mut s = state.write().await;
+    let Some(player_snapshot) = s.player.as_ref() else {
+        return;
+    };
+    let rival_template = BotProfile::rival_for(player_snapshot, 0);
+    let Some(ref mut room) = s.active_match else {
+        return;
+    };
+
+    let mut added_players = Vec::new();
+    for i in 0..count {
+        if room.find_open_slot().is_none() {
+            break;
+        }
+        let synth_id = room.alloc_synthetic_bot_id();
+        let mut profile = if kind == "rival" {
+            let mut r = rival_template.clone();
+            r.userid = synth_id;
+            let st = styles[i % styles.len()];
+            r.name = sanitize_bot_name(&format!("Rival {} #{}", st.label(), i + 1));
+            if let BotSource::Procedural(ref mut sk) = r.source {
+                sk.playstyle = st;
+            }
+            r
+        } else if kind == "mixed" {
+            let p_name = mixed_presets[i % mixed_presets.len()];
+            let mut p = BotProfile::from_preset(p_name, synth_id).unwrap();
+            p.name = sanitize_bot_name(&format!("{} #{}", p.name, i + 1));
+            p
+        } else if let Some(mut p) = BotProfile::from_preset(&kind, synth_id) {
+            let st = styles[i % styles.len()];
+            p.name = sanitize_bot_name(&format!("{} #{}", p.name, i + 1));
+            if let BotSource::Procedural(ref mut sk) = p.source {
+                if sk.playstyle == Playstyle::Balanced {
+                    sk.playstyle = st;
+                }
+            }
+            p
+        } else {
+            drop(s);
+            banchobot::reply(
+                &state,
+                target,
+                "Usage: !mp fill <6digit..1digit|aim|stream|acc|hr|dt|rival|mixed> [count]",
+            )
+            .await;
+            return;
+        };
+
+        // Slight natural SR/acc spread across filled bots
+        if count > 1 {
+            let offset = -0.25 + 0.50 * (i as f64 / (count - 1) as f64);
+            if let BotSource::Procedural(ref mut sk) = profile.source {
+                sk.target_sr = clamp_sr(sk.target_sr + offset);
+                sk.accuracy_mean = clamp_acc(sk.accuracy_mean + offset * 1.2);
+                profile.acc = sk.accuracy_mean;
+            }
+        }
+
+        let bp = profile.to_bancho_player(room.mode);
+        if room.add_bot(profile).is_ok() {
+            added_players.push(bp);
+        }
+    }
+
+    let added_count = added_players.len();
+    if added_count == 0 {
+        drop(s);
+        banchobot::reply(&state, target, "Room is full (no open slots).").await;
+        return;
+    }
+
+    let room_snapshot = room.clone();
+    if let Some(ref mut p) = s.player {
+        enqueue_room_refresh(p, &room_snapshot, &added_players);
+    }
+    drop(s);
+    banchobot::reply(&state, target, &format!("Filled {} slot(s) with '{}' bots.", added_count, kind)).await;
 }
 
 async fn handle_ghost(state: Arc<RwLock<AppState>>, player_name: &str, target: &str, args: &[&str]) {
@@ -554,6 +665,7 @@ async fn handle_preset(state: Arc<RwLock<AppState>>, target: &str, args: &[&str]
                 preferred_mods: sanitize_freemod_bits(preset.preferred_mods),
                 can_fail: preset.can_fail,
                 adaptive: false,
+                playstyle: Playstyle::Balanced,
             };
             let synth_id = room.alloc_synthetic_bot_id();
             let (uid, source) = if preset.source_type == "mimic" {
@@ -1107,6 +1219,31 @@ mod tests {
             let s = state.read().await;
             let db_conn = s.db.lock().await;
             assert!(db::get_bot_preset(&db_conn, "MySpeed").unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fill_command_and_archetype_presets() {
+        let state = setup_room_state(true).await;
+
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["fill", "rival", "4"]).await;
+        {
+            let s = state.read().await;
+            let room = s.active_match.as_ref().unwrap();
+            let bot_count = room.slots.iter().filter(|sl| sl.is_bot()).count();
+            assert_eq!(bot_count, 4);
+            let BotSource::Procedural(ref sk1) = room.slots[1].bot.as_ref().unwrap().profile.source else { panic!() };
+            let BotSource::Procedural(ref sk2) = room.slots[2].bot.as_ref().unwrap().profile.source else { panic!() };
+            assert!(sk1.adaptive && sk2.adaptive);
+            assert_ne!(sk1.playstyle, sk2.playstyle);
+        }
+
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["addbot", "stream"]).await;
+        {
+            let s = state.read().await;
+            let room = s.active_match.as_ref().unwrap();
+            let BotSource::Procedural(ref sk) = room.slots[5].bot.as_ref().unwrap().profile.source else { panic!() };
+            assert_eq!(sk.playstyle, Playstyle::Stream);
         }
     }
 }
