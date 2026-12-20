@@ -49,6 +49,8 @@ pub struct Config {
     pub discord_webhook_url: Option<String>,
     #[serde(default)]
     pub discord_webhook_min_pp: Option<f64>,
+    #[serde(default)]
+    pub mp_bot_chat_enabled: bool,
 }
 
 impl Default for Config {
@@ -74,6 +76,7 @@ impl Default for Config {
             country: None,
             discord_webhook_url: None,
             discord_webhook_min_pp: None,
+            mp_bot_chat_enabled: false,
         }
     }
 }

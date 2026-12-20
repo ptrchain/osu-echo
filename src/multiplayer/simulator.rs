@@ -3,6 +3,27 @@ use crate::multiplayer::match_state::WinCondition;
 use crate::packets::ScoreFrame;
 use crate::types::mods::Mods;
 
+#[derive(Debug, Clone, Copy)]
+pub struct FallbackMapHint {
+    pub duration_ms: i32,
+    pub object_count: usize,
+    pub stars: f64,
+    pub od: f64,
+    pub hp: f64,
+}
+
+impl Default for FallbackMapHint {
+    fn default() -> Self {
+        Self {
+            duration_ms: 180_000,
+            object_count: 260,
+            stars: 5.0,
+            od: 7.5,
+            hp: 5.5,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SimulationResult {
     pub timeline: Vec<ScoreFrame>,
@@ -62,6 +83,7 @@ struct SimObject {
 
 struct ParsedSimMap {
     objects: Vec<SimObject>,
+    overall_sr: f64,
     od: f64,
     hp: f64,
     diff_multiplier: f64,
@@ -139,7 +161,14 @@ fn analyze_beatmap(osu_bytes: &[u8], mode: u8, effective_mods: u32) -> Option<Pa
     let raw_objs: Vec<(i32, f32, f32)> = beatmap
         .hit_objects
         .iter()
-        .map(|ho| (ho.start_time.round() as i32, ho.pos.x, ho.pos.y))
+        .map(|ho| {
+            let end_ms = match &ho.kind {
+                rosu_pp::model::hit_object::HitObjectKind::Spinner(sp) => ho.start_time + sp.duration.max(0.0),
+                rosu_pp::model::hit_object::HitObjectKind::Hold(h) => ho.start_time + h.duration.max(0.0),
+                _ => ho.start_time,
+            };
+            (end_ms.round() as i32, ho.pos.x, ho.pos.y)
+        })
         .collect();
 
     // Compute local intensity per object using density (within ±750ms) and jump distance
@@ -183,23 +212,26 @@ fn analyze_beatmap(osu_bytes: &[u8], mode: u8, effective_mods: u32) -> Option<Pa
 
     Some(ParsedSimMap {
         objects,
+        overall_sr,
         od,
         hp,
         diff_multiplier,
     })
 }
 
-fn fallback_map(fallback_sr: f64) -> ParsedSimMap {
-    let count = 180usize;
-    let duration_ms = 120_000i32;
-    let step = duration_ms / count as i32;
+fn fallback_map(hint: FallbackMapHint) -> ParsedSimMap {
+    let duration_ms = hint.duration_ms.clamp(15_000, 900_000);
+    let count = hint.object_count.clamp(40, 2500);
+    let start_ms = 1_500i32;
+    let span_ms = (duration_ms - start_ms).max(10_000) as f64;
+    let fallback_sr = hint.stars.clamp(1.0, 12.0);
     let objects = (0..count)
         .map(|i| {
-            let progress = i as f64 / count as f64;
+            let progress = if count > 1 { i as f64 / (count - 1) as f64 } else { 1.0 };
             // Gentle diffspike around 65% of the song
             let spike = 0.8 + 0.5 * (-((progress - 0.65) / 0.15).powi(2)).exp();
             SimObject {
-                time_ms: 1_500 + i as i32 * step,
+                time_ms: start_ms + (progress * span_ms).round() as i32,
                 local_sr: (fallback_sr * spike).max(0.5),
             }
         })
@@ -207,14 +239,16 @@ fn fallback_map(fallback_sr: f64) -> ParsedSimMap {
 
     ParsedSimMap {
         objects,
-        od: 7.5,
-        hp: 5.5,
-        diff_multiplier: 5.0,
+        overall_sr: fallback_sr,
+        od: hint.od.clamp(0.0, 10.0),
+        hp: hint.hp.clamp(0.0, 10.0),
+        diff_multiplier: ((hint.hp + hint.od + 4.0) / 3.0).clamp(1.0, 10.0).round(),
     }
 }
 
 pub fn simulate_bot(
     osu_bytes: Option<&[u8]>,
+    fallback_hint: Option<FallbackMapHint>,
     skill: &SkillProfile,
     mode: u8,
     effective_mods: u32,
@@ -226,7 +260,7 @@ pub fn simulate_bot(
 ) -> SimulationResult {
     let map = osu_bytes
         .and_then(|b| analyze_beatmap(b, mode, effective_mods))
-        .unwrap_or_else(|| fallback_map(5.0));
+        .unwrap_or_else(|| fallback_map(fallback_hint.unwrap_or_default()));
 
     let mods = Mods::from_bits_truncate(effective_mods);
     let has_nf = mods.contains(Mods::NOFAIL);
@@ -238,12 +272,20 @@ pub fn simulate_bot(
 
     let mut rng = Rng::new(match_seed, slot_idx, bot_userid, run_nonce);
 
-    // Slight per-run form variance so repeated runs feel natural
     let form_factor = 0.94 + rng.next_f64() * 0.12;
-    let eff_target_sr = (skill.target_sr * form_factor).max(0.5);
+    let base_sr = if skill.adaptive {
+        (0.40 * skill.target_sr + 0.60 * map.overall_sr).max(0.5)
+    } else {
+        skill.target_sr
+    };
+    let eff_target_sr = (base_sr * form_factor).max(0.5);
     let base_acc = (skill.accuracy_mean / 100.0).clamp(0.5, 1.0);
     let consistency = skill.consistency.clamp(0.0, 1.0);
     let choke = skill.choke_tendency.clamp(0.0, 1.0);
+
+    let focus_phase = rng.next_f64() * std::f64::consts::TAU;
+    let focus_freq = 0.20 + rng.next_f64() * 0.25;
+    let mut miss_heat: f64 = 0.0;
 
     let mut n300: u16 = 0;
     let mut n100: u16 = 0;
@@ -272,28 +314,32 @@ pub fn simulate_bot(
         let dt_sec = ((obj.time_ms - prev_t).max(0) as f64) / 1000.0;
         prev_t = obj.time_ms;
 
-        // Passive HP drain (clamped per step so long breaks don't kill bots)
-        let drain = (map.hp * 2.2 * dt_sec.min(1.5)).max(0.0);
+        miss_heat *= (-dt_sec / 0.55).exp();
+
+        let drain = (map.hp * 1.15 * dt_sec.min(1.0)).max(0.0);
         hp = (hp - drain).clamp(0.0, 200.0);
 
-        let pressure = (obj.local_sr / eff_target_sr).max(0.1);
+        let t_sec = (obj.time_ms as f64) / 1000.0;
+        let focus_wave = (t_sec * focus_freq + focus_phase).sin();
+        let focus_pressure_mult = 1.0 - focus_wave * (0.09 * (1.1 - consistency * 0.6));
+
+        let pressure = ((obj.local_sr / eff_target_sr) * focus_pressure_mult).max(0.1);
         let progress = idx as f64 / total_objects as f64;
 
-        // Miss probability: very low when below skill, ramps up sharply above skill
-        let excess = (pressure - 0.88).max(0.0);
-        let choke_boost = if progress > 0.65 && current_combo as f64 > (total_objects as f64 * 0.4) {
-            choke * 0.025 * pressure
+        let excess = (pressure - 0.98).max(0.0);
+        let choke_boost = if progress > 0.65 && current_combo as f64 > (total_objects as f64 * 0.40) {
+            choke * 0.022 * pressure
         } else {
             0.0
         };
-        let mut p_miss = (excess.powf(1.85) * (0.28 - 0.16 * consistency) + choke_boost).clamp(0.0, 0.72);
-        if pressure < 0.75 {
-            p_miss *= 0.25;
+        let chain_boost = miss_heat * (0.11 + 0.12 * (pressure - 0.85).max(0.0));
+        let mut p_miss = (excess.powf(1.65) * (0.26 - 0.13 * consistency) + choke_boost + chain_boost).clamp(0.0, 0.72);
+        if pressure < 0.80 && miss_heat < 0.05 {
+            p_miss *= 0.20;
         }
 
-        // Non-300 probability driven by target accuracy, OD, and pressure
         let od_factor = 0.75 + (map.od / 10.0) * 0.5;
-        let acc_error = (1.0 - base_acc).max(0.002) * od_factor * (0.65 + 0.55 * pressure);
+        let acc_error = (1.0 - base_acc).max(0.002) * od_factor * (0.60 + 0.55 * pressure + 0.25 * miss_heat);
         let p_100 = (acc_error * 1.15).clamp(0.0, (1.0 - p_miss).max(0.0) * 0.85);
         let p_50 = (acc_error * 0.22 * (1.2 - consistency * 0.6)).clamp(0.0, (1.0 - p_miss - p_100).max(0.0));
 
@@ -304,23 +350,30 @@ pub fn simulate_bot(
             nmiss = nmiss.saturating_add(1);
             current_combo = 0;
             perfect = false;
-            hp = (hp - (12.0 + map.hp * 4.5)).max(0.0);
+            miss_heat = (miss_heat + 0.32).min(1.2);
+            hp = (hp - (8.0 + map.hp * 2.4)).max(0.0);
             if mode == 3 {
                 mania_bonus = (mania_bonus - 44.0).clamp(0.0, 100.0);
             }
             if skill.can_fail && !has_nf && (hp <= 0.0 || has_sd || has_pf) {
-                hp = 0.0;
                 failed_now = true;
+                if fail_time_ms.is_none() {
+                    fail_time_ms = Some(obj.time_ms);
+                }
+                hp = 120.0;
             }
         } else if roll < p_miss + p_50 {
             n50 = n50.saturating_add(1);
             current_combo = current_combo.saturating_add(1);
             max_combo = max_combo.max(current_combo);
             if has_pf && skill.can_fail && !has_nf {
-                hp = 0.0;
                 failed_now = true;
+                if fail_time_ms.is_none() {
+                    fail_time_ms = Some(obj.time_ms);
+                }
+                hp = 120.0;
             } else {
-                hp = (hp + 0.5).min(200.0);
+                hp = (hp + 1.2).min(200.0);
             }
             let hit_val = 50.0;
             score_v1 += hit_val + (hit_val * ((current_combo.saturating_sub(1) as f64) * map.diff_multiplier * mod_mult) / 25.0);
@@ -338,10 +391,13 @@ pub fn simulate_bot(
             current_combo = current_combo.saturating_add(1);
             max_combo = max_combo.max(current_combo);
             if has_pf && skill.can_fail && !has_nf {
-                hp = 0.0;
                 failed_now = true;
+                if fail_time_ms.is_none() {
+                    fail_time_ms = Some(obj.time_ms);
+                }
+                hp = 120.0;
             } else {
-                hp = (hp + (2.5 - map.hp * 0.12).max(0.8)).min(200.0);
+                hp = (hp + (3.5 - map.hp * 0.15).max(1.2)).min(200.0);
             }
             let hit_val = 100.0;
             score_v1 += hit_val + (hit_val * ((current_combo.saturating_sub(1) as f64) * map.diff_multiplier * mod_mult) / 25.0);
@@ -367,7 +423,7 @@ pub fn simulate_bot(
             }
             current_combo = current_combo.saturating_add(1);
             max_combo = max_combo.max(current_combo);
-            hp = (hp + (4.5 - map.hp * 0.22).max(1.5)).min(200.0);
+            hp = (hp + (6.5 - map.hp * 0.25).max(2.5)).min(200.0);
             let hit_val = 300.0;
             score_v1 += hit_val + (hit_val * ((current_combo.saturating_sub(1) as f64) * map.diff_multiplier * mod_mult) / 25.0);
             v2_combo_sum += current_combo as f64;
@@ -403,7 +459,7 @@ pub fn simulate_bot(
                 max_combo,
                 current_combo,
                 perfect,
-                current_hp: hp.round().clamp(0.0, 200.0) as u8,
+                current_hp: if failed_now { 0 } else { hp.round().clamp(1.0, 200.0) as u8 },
                 tag_byte: 0,
                 using_score_v2,
                 combo_portion,
@@ -422,11 +478,6 @@ pub fn simulate_bot(
             }
             last_emit_t = Some(obj.time_ms);
         }
-
-        if failed_now {
-            fail_time_ms = Some(obj.time_ms);
-            break;
-        }
     }
 
     SimulationResult { timeline, fail_time_ms }
@@ -436,6 +487,7 @@ pub fn simulate_bot(
 /// target score's `(n300, n100, n50, ngeki, nkatu, nmiss, max_combo, total_score)`.
 pub fn simulate_constrained_score(
     osu_bytes: Option<&[u8]>,
+    fallback_hint: Option<FallbackMapHint>,
     target: &ConstrainedScore,
     mode: u8,
     slot_idx: usize,
@@ -443,7 +495,7 @@ pub fn simulate_constrained_score(
 ) -> SimulationResult {
     let map = osu_bytes
         .and_then(|b| analyze_beatmap(b, mode, target.mods))
-        .unwrap_or_else(|| fallback_map(5.0));
+        .unwrap_or_else(|| fallback_map(fallback_hint.unwrap_or_default()));
 
     let is_mania = mode == 3;
     let total_hits: usize = if is_mania {
@@ -757,6 +809,7 @@ mod tests {
             choke_tendency: 0.3,
             preferred_mods: 0,
             can_fail: false,
+            adaptive: false,
         };
         let high_skill = SkillProfile {
             target_sr: 9.0,
@@ -765,10 +818,11 @@ mod tests {
             choke_tendency: 0.05,
             preferred_mods: 0,
             can_fail: false,
+            adaptive: false,
         };
 
-        let low_res = simulate_bot(Some(&map), &low_skill, 0, 0, WinCondition::Score, 1, 1_000_000_001, 42, 0);
-        let high_res = simulate_bot(Some(&map), &high_skill, 0, 0, WinCondition::Score, 2, 1_000_000_002, 42, 0);
+        let low_res = simulate_bot(Some(&map), None, &low_skill, 0, 0, WinCondition::Score, 1, 1_000_000_001, 42, 0);
+        let high_res = simulate_bot(Some(&map), None, &high_skill, 0, 0, WinCondition::Score, 2, 1_000_000_002, 42, 0);
 
         let low_final = low_res.timeline.last().unwrap();
         let high_final = high_res.timeline.last().unwrap();
@@ -781,8 +835,8 @@ mod tests {
     fn test_identical_presets_in_different_slots_produce_distinct_timelines() {
         let map = sample_osu_map(4.0, 100, 180, 100);
         let skill = SkillProfile::default();
-        let r1 = simulate_bot(Some(&map), &skill, 0, 0, WinCondition::Score, 1, 1_000_000_001, 777, 0);
-        let r2 = simulate_bot(Some(&map), &skill, 0, 0, WinCondition::Score, 2, 1_000_000_002, 777, 0);
+        let r1 = simulate_bot(Some(&map), None, &skill, 0, 0, WinCondition::Score, 1, 1_000_000_001, 777, 0);
+        let r2 = simulate_bot(Some(&map), None, &skill, 0, 0, WinCondition::Score, 2, 1_000_000_002, 777, 0);
         assert_ne!(r1.timeline, r2.timeline);
     }
 
@@ -796,23 +850,25 @@ mod tests {
             choke_tendency: 0.0,
             preferred_mods: 0,
             can_fail: false,
+            adaptive: false,
         };
 
         // ScoreV2 stays <= 1,000,000
-        let v2 = simulate_bot(Some(&map), &pro, 0, 0, WinCondition::ScoreV2, 1, 1_000_000_001, 99, 0);
+        let v2 = simulate_bot(Some(&map), None, &pro, 0, 0, WinCondition::ScoreV2, 1, 1_000_000_001, 99, 0);
         let v2_final = v2.timeline.last().unwrap();
         assert!(v2_final.using_score_v2);
         assert!(v2_final.total_score <= 1_000_000 && v2_final.total_score > 0);
 
         // Mania stays <= 1,000,000
-        let mania = simulate_bot(Some(&map), &pro, 3, 0, WinCondition::Score, 1, 1_000_000_001, 99, 0);
+        let mania = simulate_bot(Some(&map), None, &pro, 3, 0, WinCondition::Score, 1, 1_000_000_001, 99, 0);
         let mania_final = mania.timeline.last().unwrap();
         assert!(mania_final.total_score <= 1_000_000 && mania_final.total_score > 0);
 
         // ScoreV1 scales with HR+HD+DT vs NM
-        let nm = simulate_bot(Some(&map), &pro, 0, 0, WinCondition::Score, 1, 1_000_000_001, 99, 0);
+        let nm = simulate_bot(Some(&map), None, &pro, 0, 0, WinCondition::Score, 1, 1_000_000_001, 99, 0);
         let hdhrdt = simulate_bot(
             Some(&map),
+            None,
             &pro,
             0,
             (Mods::HIDDEN | Mods::HARDROCK | Mods::DOUBLETIME).bits(),
@@ -836,21 +892,31 @@ mod tests {
             choke_tendency: 0.5,
             preferred_mods: 0,
             can_fail: true,
+            adaptive: false,
         };
 
-        let res_fail = simulate_bot(Some(&hard_map), &weak, 0, 0, WinCondition::Score, 1, 1_000_000_001, 123, 0);
+        let res_fail = simulate_bot(Some(&hard_map), None, &weak, 0, 0, WinCondition::Score, 1, 1_000_000_001, 123, 0);
         assert!(res_fail.fail_time_ms.is_some(), "weak bot should fail on high-HP hard map");
-        assert_eq!(res_fail.timeline.last().unwrap().current_hp, 0);
+        let last = res_fail.timeline.last().unwrap();
+        assert_eq!(last.n300 + last.n100 + last.n50 + last.nmiss, 150);
 
-        let res_nf = simulate_bot(Some(&hard_map), &weak, 0, Mods::NOFAIL.bits(), WinCondition::Score, 1, 1_000_000_001, 123, 0);
+        let res_nf = simulate_bot(Some(&hard_map), None, &weak, 0, Mods::NOFAIL.bits(), WinCondition::Score, 1, 1_000_000_001, 123, 0);
         assert!(res_nf.fail_time_ms.is_none(), "NF must prevent failing");
     }
 
     #[test]
     fn test_strictly_monotonic_timestamps_and_fallback() {
-        let skill = SkillProfile::default();
-        let res = simulate_bot(None, &skill, 0, 0, WinCondition::Score, 1, 1_000_000_001, 55, 0);
+        let skill = SkillProfile { can_fail: false, ..SkillProfile::default() };
+        let hint = FallbackMapHint {
+            duration_ms: 240_000,
+            object_count: 400,
+            stars: 5.2,
+            od: 8.0,
+            hp: 5.0,
+        };
+        let res = simulate_bot(None, Some(hint), &skill, 0, 0, WinCondition::Score, 1, 1_000_000_001, 55, 0);
         assert!(!res.timeline.is_empty());
+        assert_eq!(res.timeline.last().unwrap().time, 240_000);
         for w in res.timeline.windows(2) {
             assert!(w[1].time > w[0].time, "timestamps must be strictly monotonic: {} -> {}", w[0].time, w[1].time);
         }
@@ -872,7 +938,7 @@ mod tests {
             perfect: false,
         };
 
-        let res = simulate_constrained_score(Some(&map), &target, 0, 2, 1234);
+        let res = simulate_constrained_score(Some(&map), None, &target, 0, 2, 1234);
         assert!(res.fail_time_ms.is_none());
         assert!(res.timeline.len() >= 2);
         for w in res.timeline.windows(2) {

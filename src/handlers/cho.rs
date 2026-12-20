@@ -28,6 +28,23 @@ pub fn safe_logout_bots(player: &mut Player, removed_bot_ids: &[i32], friend_ids
     }
 }
 
+fn fast_find_local_osu_by_hint(
+    sdir: &std::path::Path,
+    map_id: i32,
+    md5: &str,
+    beatmap_name: &str,
+) -> Option<(crate::types::beatmap::Beatmap, String)> {
+    if beatmap_name.is_empty() {
+        return None;
+    }
+    let id_opt = if map_id > 0 { Some(map_id as i64) } else { None };
+    let (bmap, content) = utils::find_and_parse_local_osu_file(sdir, None, id_opt, None, Some(beatmap_name))?;
+    if !md5.is_empty() && !bmap.file_md5.eq_ignore_ascii_case(md5) {
+        return None;
+    }
+    Some((bmap, content))
+}
+
 /// Asynchronously locates and caches a beatmap's `.osu` file content in SQLite so
 /// `OsuMatchStart` never blocks the `/cho` poll loop with a synchronous `Songs/` scan.
 fn spawn_prefetch_beatmap_osu(state: Arc<RwLock<AppState>>, md5: String, beatmap_id: i32, beatmap_name: String) {
@@ -55,6 +72,11 @@ fn spawn_prefetch_beatmap_osu(state: Arc<RwLock<AppState>>, md5: String, beatmap
         let hint_opt = if beatmap_name.is_empty() { None } else { Some(beatmap_name) };
 
         let found = tokio::task::spawn_blocking(move || {
+            if let Some(ref hint) = hint_opt {
+                if let Some(hit) = fast_find_local_osu_by_hint(&sdir, beatmap_id, &md5_clone, hint) {
+                    return Some(hit);
+                }
+            }
             utils::find_and_parse_local_osu_file(&sdir, None, id_opt, Some(md5_clone.as_str()), hint_opt.as_deref())
         })
         .await
@@ -97,18 +119,22 @@ fn frame_accuracy_pct(f: &packets::ScoreFrame, mode: u8) -> f64 {
     }
 }
 
-fn finalize_match(room: &mut MatchRoom, player: &mut Player) {
+fn finalize_match(room: &mut MatchRoom, player: &mut Player, bot_chat_enabled: bool) -> db::MpMatchHistoryRecord {
+    #[derive(serde::Serialize)]
     struct Entry {
         name: String,
+        #[serde(skip)]
         team: Team,
         score: i32,
         acc: f64,
         max_combo: u16,
         failed: bool,
+        is_bot: bool,
     }
 
     let mut entries: Vec<Entry> = Vec::new();
     let mode = room.mode;
+    let mut player_score = 0i32;
 
     // Collect human entry
     if let Some(human_idx) = room.find_human_slot(player.userid) {
@@ -118,6 +144,7 @@ fn finalize_match(room: &mut MatchRoom, player: &mut Player) {
         } else {
             (0, 0.0, 0)
         };
+        player_score = score;
         entries.push(Entry {
             name: player.name.clone(),
             team,
@@ -125,13 +152,19 @@ fn finalize_match(room: &mut MatchRoom, player: &mut Player) {
             acc,
             max_combo,
             failed: room.human_failed,
+            is_bot: false,
         });
     }
+
+    let mut first_bot_chat: Option<(String, i32)> = None;
 
     // Flush final frames for all bots and collect their results
     for (slot_idx, slot) in room.slots.iter_mut().enumerate() {
         let team = slot.team;
         if let Some(ref mut bot) = slot.bot {
+            if first_bot_chat.is_none() {
+                first_bot_chat = Some((bot.profile.name.clone(), bot.profile.userid));
+            }
             if !bot.has_failed && bot.fail_time_ms.is_some() {
                 bot.has_failed = true;
                 player.queue.extend_from_slice(&packets::match_player_failed(slot_idx as i32));
@@ -150,22 +183,26 @@ fn finalize_match(room: &mut MatchRoom, player: &mut Player) {
                     acc: frame_accuracy_pct(last_frame, mode),
                     max_combo: last_frame.max_combo,
                     failed: bot.has_failed,
+                    is_bot: true,
                 });
             }
         }
     }
 
-    let summary = if room.team_type.is_team_mode() {
+    let (winner_name, summary) = if room.team_type.is_team_mode() {
         let red_total: i64 = entries.iter().filter(|e| e.team == Team::Red && !e.failed).map(|e| e.score as i64).sum();
         let blue_total: i64 = entries.iter().filter(|e| e.team == Team::Blue && !e.failed).map(|e| e.score as i64).sum();
-        let winner = if red_total > blue_total {
-            "Red Team wins!"
+        let (winner_label, winner_msg) = if red_total > blue_total {
+            ("Red Team", "Red Team wins!")
         } else if blue_total > red_total {
-            "Blue Team wins!"
+            ("Blue Team", "Blue Team wins!")
         } else {
-            "It's a tie!"
+            ("Tie", "It's a tie!")
         };
-        format!("Match finished — {} (Red: {} vs Blue: {})", winner, red_total, blue_total)
+        (
+            winner_label.to_string(),
+            format!("Match finished — {} (Red: {} vs Blue: {})", winner_msg, red_total, blue_total),
+        )
     } else {
         entries.sort_by(|a, b| {
             a.failed.cmp(&b.failed).then_with(|| match room.win_condition {
@@ -174,6 +211,7 @@ fn finalize_match(room: &mut MatchRoom, player: &mut Player) {
                 WinCondition::Score | WinCondition::ScoreV2 => b.score.cmp(&a.score),
             })
         });
+        let winner = entries.first().map(|e| e.name.clone()).unwrap_or_else(|| player.name.clone());
         let board: Vec<String> = entries
             .iter()
             .take(4)
@@ -183,11 +221,23 @@ fn finalize_match(room: &mut MatchRoom, player: &mut Player) {
                 format!("#{} {} ({}, {:.1}%, {}x){}", i + 1, e.name, e.score, e.acc, e.max_combo, fail_tag)
             })
             .collect();
-        if board.is_empty() {
+        let msg = if board.is_empty() {
             "Match finished!".to_string()
         } else {
             format!("Match finished — {}", board.join(" | "))
-        }
+        };
+        (winner, msg)
+    };
+
+    let history_record = db::MpMatchHistoryRecord {
+        id: 0,
+        played_at: chrono::Utc::now().timestamp(),
+        beatmap_md5: room.beatmap_md5.clone(),
+        beatmap_name: room.beatmap_name.clone(),
+        win_condition: room.win_condition as u8,
+        player_score,
+        winner_name,
+        results_json: serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string()),
     };
 
     room.reset_after_match();
@@ -195,6 +245,13 @@ fn finalize_match(room: &mut MatchRoom, player: &mut Player) {
     player.queue.extend_from_slice(&packets::match_complete());
     player.queue.extend_from_slice(&packets::update_match(&wire, true));
     player.queue.extend_from_slice(&packets::send_msg("BanchoBot", &summary, "#multiplayer", BANCHOBOT_ID));
+    if bot_chat_enabled {
+        if let Some((bname, buid)) = first_bot_chat {
+            player.queue.extend_from_slice(&packets::send_msg(&bname, "gg", "#multiplayer", buid));
+        }
+    }
+
+    history_record
 }
 
 pub fn create_bot_player(name: &str, userid: i32) -> Player {
@@ -368,6 +425,7 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                             };
 
                             let mut s = state.write().await;
+                            let active_wire = s.active_match.as_ref().map(|m| m.to_wire());
                             let bot_players: Vec<Player> = s
                                 .active_match
                                 .as_ref()
@@ -379,6 +437,7 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                                 })
                                 .unwrap_or_default();
                             if let Some(ref mut p) = s.player {
+                                let mut matched_mp_bot = false;
                                 for target_id in requested_ids {
                                     if target_id == p.userid {
                                         p.queue.extend_from_slice(&packets::user_presence(p));
@@ -390,6 +449,8 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                                         p.queue.extend_from_slice(&packets::user_presence(&bot));
                                     } else if let Some(bp) = bot_players.iter().find(|b| b.userid == target_id) {
                                         p.queue.extend_from_slice(&packets::user_presence(bp));
+                                        p.queue.extend_from_slice(&packets::user_stats(bp));
+                                        matched_mp_bot = true;
                                     } else if target_id > 2 {
                                         if let Some(f) = friend_records.iter().find(|fr| fr.friend_id == target_id) {
                                             let display_name = if f.friend_name.is_empty() { format!("Friend {}", f.friend_id) } else { f.friend_name.clone() };
@@ -409,6 +470,11 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                                         }
                                     }
                                 }
+                                if matched_mp_bot {
+                                    if let Some(ref wire) = active_wire {
+                                        p.queue.extend_from_slice(&packets::update_match(wire, true));
+                                    }
+                                }
                             }
                         }
                     }
@@ -422,6 +488,7 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                             };
 
                             let mut s = state.write().await;
+                            let active_wire = s.active_match.as_ref().map(|m| m.to_wire());
                             let bot_players: Vec<Player> = s
                                 .active_match
                                 .as_ref()
@@ -433,6 +500,7 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                                 })
                                 .unwrap_or_default();
                             if let Some(ref mut p) = s.player {
+                                let mut matched_mp_bot = false;
                                 for target_id in requested_ids {
                                     if target_id == p.userid {
                                         p.enqueue_stats();
@@ -444,6 +512,7 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                                         p.queue.extend_from_slice(&packets::user_stats(&bot));
                                     } else if let Some(bp) = bot_players.iter().find(|b| b.userid == target_id) {
                                         p.queue.extend_from_slice(&packets::user_stats(bp));
+                                        matched_mp_bot = true;
                                     } else if target_id > 2 {
                                         if let Some(f) = friend_records.iter().find(|fr| fr.friend_id == target_id) {
                                             let display_name = if f.friend_name.is_empty() { format!("Friend {}", f.friend_id) } else { f.friend_name.clone() };
@@ -461,6 +530,11 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                                             fp.info_text = String::new();
                                             p.queue.extend_from_slice(&packets::user_stats(&fp));
                                         }
+                                    }
+                                }
+                                if matched_mp_bot {
+                                    if let Some(ref wire) = active_wire {
+                                        p.queue.extend_from_slice(&packets::update_match(wire, true));
                                     }
                                 }
                             }
@@ -1047,35 +1121,85 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                                     .collect();
                                 Some((
                                     room.beatmap_md5.clone(),
+                                    room.beatmap_id,
+                                    room.beatmap_name.clone(),
                                     room.mode,
                                     room.win_condition,
                                     room.rng_seed_override,
                                     room.seed,
                                     room.run_nonce,
                                     replay_folder,
+                                    utils::resolve_songs_folder(&s.config),
                                     bots,
                                 ))
                             })
                         };
 
-                        if let Some((md5, mode, win_condition, seed_override, wire_seed, run_nonce, replay_folder, bots)) = start_snapshot {
-                            // Fast DB-only .osu + PB lookup (never block /cho with a full Songs/ disk scan)
+                        if let Some((md5, map_id, map_name, mode, win_condition, seed_override, wire_seed, run_nonce, replay_folder, songs_dir, bots)) = start_snapshot {
                             let has_pb_bot = bots.iter().any(|(_, _, _, p)| matches!(p, BotStartPlan::PersonalBest { .. }));
-                            let (osu_content, pb_score) = {
+                            let (mut osu_content, mut fallback_hint, pb_score) = {
                                 let s = state.read().await;
                                 let db_conn = s.db.lock().await;
-                                let osu = if !md5.is_empty() {
-                                    db::get_beatmap_by_md5(&db_conn, &md5).ok().flatten().and_then(|b| b.file_content)
+                                let bmap_row = if !md5.is_empty() {
+                                    db::get_beatmap_by_md5(&db_conn, &md5).ok().flatten()
                                 } else {
                                     None
-                                };
+                                }
+                                .or_else(|| if map_id > 0 { db::get_beatmap_by_id(&db_conn, map_id as i64).ok().flatten() } else { None });
+
+                                let hint = bmap_row.as_ref().and_then(|b| {
+                                    if b.total_length <= 0 {
+                                        return None;
+                                    }
+                                    let objs = (b.count_normal + b.count_slider + b.count_spinner).max(40) as usize;
+                                    Some(simulator::FallbackMapHint {
+                                        duration_ms: b.total_length.saturating_mul(1000),
+                                        object_count: objs,
+                                        stars: if b.difficultyrating > 0.0 { b.difficultyrating } else { 5.0 },
+                                        od: if b.diff_overall > 0.0 { b.diff_overall } else { 7.5 },
+                                        hp: if b.diff_drain > 0.0 { b.diff_drain } else { 5.5 },
+                                    })
+                                });
+                                let osu = bmap_row.and_then(|b| b.file_content);
                                 let pb = if has_pb_bot {
                                     crate::multiplayer::mimic::resolve_personal_best_score(&db_conn, &player_name, &md5, mode)
                                 } else {
                                     None
                                 };
-                                (osu, pb)
+                                (osu, hint, pb)
                             };
+
+                            if osu_content.is_none() && !map_name.is_empty() {
+                                if let Some(sdir) = songs_dir {
+                                    let md5_c = md5.clone();
+                                    let name_c = map_name.clone();
+                                    let fast_hit = tokio::time::timeout(
+                                        std::time::Duration::from_millis(250),
+                                        tokio::task::spawn_blocking(move || fast_find_local_osu_by_hint(&sdir, map_id, &md5_c, &name_c)),
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(|r| r.ok())
+                                    .flatten();
+
+                                    if let Some((local_bmap, content)) = fast_hit {
+                                        if fallback_hint.is_none() && local_bmap.total_length > 0 {
+                                            fallback_hint = Some(simulator::FallbackMapHint {
+                                                duration_ms: local_bmap.total_length.saturating_mul(1000),
+                                                object_count: (local_bmap.count_normal + local_bmap.count_slider + local_bmap.count_spinner).max(40) as usize,
+                                                stars: if local_bmap.difficultyrating > 0.0 { local_bmap.difficultyrating } else { 5.0 },
+                                                od: local_bmap.diff_overall,
+                                                hp: local_bmap.diff_drain,
+                                            });
+                                        }
+                                        let s = state.read().await;
+                                        let db_conn = s.db.lock().await;
+                                        let _ = db::insert_beatmap(&db_conn, &local_bmap);
+                                        let _ = db::update_beatmap_file_content(&db_conn, &local_bmap.file_md5, &content);
+                                        osu_content = Some(content);
+                                    }
+                                }
+                            }
 
                             let (match_seed, effective_nonce) = match seed_override {
                                 Some(seed) => (seed, 0u64),
@@ -1088,10 +1212,11 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                             for (slot_idx, bot_uid, eff_mods, plan) in &bots {
                                 let res = match plan {
                                     BotStartPlan::Constrained(target_score) => {
-                                        simulator::simulate_constrained_score(osu_bytes, target_score, mode, *slot_idx, match_seed)
+                                        simulator::simulate_constrained_score(osu_bytes, fallback_hint, target_score, mode, *slot_idx, match_seed)
                                     }
                                     BotStartPlan::Procedural(skill) => simulator::simulate_bot(
                                         osu_bytes,
+                                        fallback_hint,
                                         skill,
                                         mode,
                                         *eff_mods,
@@ -1103,11 +1228,12 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                                     ),
                                     BotStartPlan::PersonalBest { bot_name, fallback } => {
                                         if let Some(ref pb) = pb_score {
-                                            simulator::simulate_constrained_score(osu_bytes, pb, mode, *slot_idx, match_seed)
+                                            simulator::simulate_constrained_score(osu_bytes, fallback_hint, pb, mode, *slot_idx, match_seed)
                                         } else {
                                             notices.push(format!("No local PB found for this map; using Rival fallback for {}.", bot_name));
                                             simulator::simulate_bot(
                                                 osu_bytes,
+                                                fallback_hint,
                                                 fallback,
                                                 mode,
                                                 *eff_mods,
@@ -1125,11 +1251,12 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                                             .ok_or_else(|| "Replay folder not configured.".to_string())
                                             .and_then(|folder| crate::multiplayer::mimic::load_replay_ghost_confined(folder, path));
                                         match loaded {
-                                            Ok(sc) => simulator::simulate_constrained_score(osu_bytes, &sc, mode, *slot_idx, match_seed),
+                                            Ok(sc) => simulator::simulate_constrained_score(osu_bytes, fallback_hint, &sc, mode, *slot_idx, match_seed),
                                             Err(err) => {
                                                 notices.push(format!("Failed to load replay ghost {} ({}); using Rival fallback.", bot_name, err));
                                                 simulator::simulate_bot(
                                                     osu_bytes,
+                                                    fallback_hint,
                                                     fallback,
                                                     mode,
                                                     *eff_mods,
@@ -1147,6 +1274,8 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                             }
 
                             let mut s = state.write().await;
+                            let bot_chat_enabled = s.config.mp_bot_chat_enabled;
+                            let mut first_bot_glhf: Option<(String, i32)> = None;
                             let wire_out = if let Some(ref mut room) = s.active_match {
                                 room.in_progress = true;
                                 room.human_last_frame = None;
@@ -1156,6 +1285,11 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                                 for slot in &mut room.slots {
                                     if matches!(slot.status, SlotStatus::NotReady | SlotStatus::Ready) {
                                         slot.status = SlotStatus::Playing;
+                                    }
+                                    if first_bot_glhf.is_none() {
+                                        if let Some(ref b) = slot.bot {
+                                            first_bot_glhf = Some((b.profile.name.clone(), b.profile.userid));
+                                        }
                                     }
                                 }
                                 for (slot_idx, res) in sim_results {
@@ -1173,6 +1307,11 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                             if let (Some(ref mut p), Some(wire)) = (&mut s.player, wire_out) {
                                 for note in &notices {
                                     p.queue.extend_from_slice(&packets::send_msg("BanchoBot", note, "#multiplayer", BANCHOBOT_ID));
+                                }
+                                if bot_chat_enabled {
+                                    if let Some((bname, buid)) = first_bot_glhf {
+                                        p.queue.extend_from_slice(&packets::send_msg(&bname, "glhf!", "#multiplayer", buid));
+                                    }
                                 }
                                 p.queue.extend_from_slice(&packets::match_start(&wire));
                             }
@@ -1192,12 +1331,17 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                     }
                     x if x == packets::PacketId::OsuMatchScoreUpdate as u16 => {
                         let mut reader = packets::PacketReader::new(in_pkt.payload);
-                        if let Ok(frame) = reader.read_score_frame() {
+                        if let Ok(mut frame) = reader.read_score_frame() {
                             let current_time = frame.time;
                             let mut s = state.write().await;
+                            let player_uid = s.player.as_ref().map(|p| p.userid).unwrap_or(2);
                             let mut out_bytes = Vec::new();
                             if let Some(ref mut room) = s.active_match {
                                 if room.in_progress {
+                                    if let Some(human_idx) = room.find_human_slot(player_uid) {
+                                        frame.id = human_idx as u8;
+                                        out_bytes.extend_from_slice(&packets::match_score_update(&frame));
+                                    }
                                     room.human_last_frame = Some(frame);
                                     for (slot_idx, slot) in room.slots.iter_mut().enumerate() {
                                         if slot.status != SlotStatus::Playing {
@@ -1226,29 +1370,55 @@ pub async fn handle(state: Arc<RwLock<AppState>>, osu_token: Option<&str>, body_
                         }
                     }
                     x if x == packets::PacketId::OsuMatchFailed as u16 => {
-                        let mut s = state.write().await;
-                        let AppState { active_match, player, .. } = &mut *s;
-                        if let (Some(ref mut room), Some(ref mut p)) = (active_match, player) {
-                            if room.in_progress {
-                                room.human_failed = true;
-                                let all_bots_failed = room
-                                    .slots
-                                    .iter()
-                                    .filter_map(|sl| sl.bot.as_ref())
-                                    .all(|b| b.has_failed);
-                                if all_bots_failed {
-                                    finalize_match(room, p);
+                        let history_rec = {
+                            let mut s = state.write().await;
+                            let bot_chat = s.config.mp_bot_chat_enabled;
+                            let AppState { active_match, player, .. } = &mut *s;
+                            if let (Some(ref mut room), Some(ref mut p)) = (active_match, player) {
+                                if room.in_progress {
+                                    room.human_failed = true;
+                                    let all_bots_failed = room
+                                        .slots
+                                        .iter()
+                                        .filter_map(|sl| sl.bot.as_ref())
+                                        .all(|b| b.has_failed);
+                                    if all_bots_failed {
+                                        Some(finalize_match(room, p, bot_chat))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
                                 }
+                            } else {
+                                None
                             }
+                        };
+                        if let Some(rec) = history_rec {
+                            let s = state.read().await;
+                            let db_conn = s.db.lock().await;
+                            let _ = db::record_mp_match(&db_conn, &rec);
                         }
                     }
                     x if x == packets::PacketId::OsuMatchComplete as u16 => {
-                        let mut s = state.write().await;
-                        let AppState { active_match, player, .. } = &mut *s;
-                        if let (Some(ref mut room), Some(ref mut p)) = (active_match, player) {
-                            if room.in_progress {
-                                finalize_match(room, p);
+                        let history_rec = {
+                            let mut s = state.write().await;
+                            let bot_chat = s.config.mp_bot_chat_enabled;
+                            let AppState { active_match, player, .. } = &mut *s;
+                            if let (Some(ref mut room), Some(ref mut p)) = (active_match, player) {
+                                if room.in_progress {
+                                    Some(finalize_match(room, p, bot_chat))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
                             }
+                        };
+                        if let Some(rec) = history_rec {
+                            let s = state.read().await;
+                            let db_conn = s.db.lock().await;
+                            let _ = db::record_mp_match(&db_conn, &rec);
                         }
                     }
                     x if x == packets::PacketId::OsuLogout as u16 => {
@@ -2114,6 +2284,7 @@ mod tests {
         assert!(pkts_ls.iter().any(|p| p.id == packets::PacketId::ChoMatchSkip as u16));
 
         // 3. Multiple OsuMatchScoreUpdate ticks
+        let mut human_echoes_received = 0usize;
         let mut bot_updates_received = 0usize;
         for t in [5_000i32, 30_000, 75_000] {
             let human_frame = packets::ScoreFrame {
@@ -2136,12 +2307,18 @@ mod tests {
             for p in pkts_tick {
                 if p.id == packets::PacketId::ChoMatchScoreUpdate as u16 {
                     let decoded = packets::PacketReader::new(p.payload).read_score_frame().unwrap();
-                    assert!(decoded.id == 1 || decoded.id == 2);
-                    assert!(decoded.time <= t);
-                    bot_updates_received += 1;
+                    if decoded.id == 0 {
+                        assert_eq!(decoded.total_score, t * 10);
+                        human_echoes_received += 1;
+                    } else {
+                        assert!(decoded.id == 1 || decoded.id == 2);
+                        assert!(decoded.time <= t);
+                        bot_updates_received += 1;
+                    }
                 }
             }
         }
+        assert_eq!(human_echoes_received, 3, "Human ScoreFrame must be echoed back for client MP scoreboard");
         assert!(bot_updates_received >= 4, "Expected live bot ScoreFrame updates, got {}", bot_updates_received);
 
         // 4. OsuMatchComplete

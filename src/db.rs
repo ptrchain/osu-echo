@@ -165,6 +165,32 @@ pub fn init_db(conn: &Connection) -> SqlResult<()> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_user_medals_player ON user_medals(player_name);
+
+        CREATE TABLE IF NOT EXISTS mp_bot_presets (
+            name TEXT PRIMARY KEY,
+            source_type TEXT NOT NULL DEFAULT 'procedural',
+            target_sr REAL NOT NULL DEFAULT 5.3,
+            acc_mean REAL NOT NULL DEFAULT 97.5,
+            consistency REAL NOT NULL DEFAULT 0.72,
+            choke REAL NOT NULL DEFAULT 0.25,
+            preferred_mods INTEGER NOT NULL DEFAULT 0,
+            can_fail INTEGER NOT NULL DEFAULT 1,
+            mimic_userid INTEGER,
+            country INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS mp_match_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            played_at INTEGER NOT NULL,
+            beatmap_md5 TEXT NOT NULL,
+            beatmap_name TEXT NOT NULL,
+            win_condition INTEGER NOT NULL,
+            player_score INTEGER NOT NULL,
+            winner_name TEXT NOT NULL,
+            results_json TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_mp_match_history_played_at ON mp_match_history(played_at DESC);
     ",
     )?;
 
@@ -1540,6 +1566,150 @@ pub fn get_mode_total_hits(conn: &Connection, player_name: &str, mode: i32) -> S
     Ok(hits)
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MpBotPreset {
+    pub name: String,
+    pub source_type: String,
+    pub target_sr: f64,
+    pub acc_mean: f64,
+    pub consistency: f64,
+    pub choke: f64,
+    pub preferred_mods: u32,
+    pub can_fail: bool,
+    pub mimic_userid: Option<i32>,
+    pub country: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MpMatchHistoryRecord {
+    pub id: i64,
+    pub played_at: i64,
+    pub beatmap_md5: String,
+    pub beatmap_name: String,
+    pub win_condition: u8,
+    pub player_score: i32,
+    pub winner_name: String,
+    pub results_json: String,
+}
+
+pub fn save_bot_preset(conn: &Connection, preset: &MpBotPreset) -> SqlResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO mp_bot_presets
+            (name, source_type, target_sr, acc_mean, consistency, choke, preferred_mods, can_fail, mimic_userid, country)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            preset.name,
+            preset.source_type,
+            preset.target_sr,
+            preset.acc_mean,
+            preset.consistency,
+            preset.choke,
+            preset.preferred_mods as i64,
+            if preset.can_fail { 1 } else { 0 },
+            preset.mimic_userid,
+            preset.country as i32,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_bot_preset(conn: &Connection, name: &str) -> SqlResult<Option<MpBotPreset>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT name, source_type, target_sr, acc_mean, consistency, choke, preferred_mods, can_fail, mimic_userid, country
+         FROM mp_bot_presets WHERE LOWER(name) = LOWER(?1)",
+        params![name],
+        |row| {
+            Ok(MpBotPreset {
+                name: row.get(0)?,
+                source_type: row.get(1)?,
+                target_sr: row.get(2)?,
+                acc_mean: row.get(3)?,
+                consistency: row.get(4)?,
+                choke: row.get(5)?,
+                preferred_mods: row.get::<_, i64>(6)? as u32,
+                can_fail: row.get::<_, i32>(7)? != 0,
+                mimic_userid: row.get(8)?,
+                country: row.get::<_, i32>(9)? as u8,
+            })
+        },
+    )
+    .optional()
+}
+
+pub fn list_bot_presets(conn: &Connection) -> SqlResult<Vec<MpBotPreset>> {
+    let mut stmt = conn.prepare(
+        "SELECT name, source_type, target_sr, acc_mean, consistency, choke, preferred_mods, can_fail, mimic_userid, country
+         FROM mp_bot_presets ORDER BY LOWER(name) ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(MpBotPreset {
+            name: row.get(0)?,
+            source_type: row.get(1)?,
+            target_sr: row.get(2)?,
+            acc_mean: row.get(3)?,
+            consistency: row.get(4)?,
+            choke: row.get(5)?,
+            preferred_mods: row.get::<_, i64>(6)? as u32,
+            can_fail: row.get::<_, i32>(7)? != 0,
+            mimic_userid: row.get(8)?,
+            country: row.get::<_, i32>(9)? as u8,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn delete_bot_preset(conn: &Connection, name: &str) -> SqlResult<bool> {
+    let affected = conn.execute("DELETE FROM mp_bot_presets WHERE LOWER(name) = LOWER(?1)", params![name])?;
+    Ok(affected > 0)
+}
+
+pub fn record_mp_match(conn: &Connection, rec: &MpMatchHistoryRecord) -> SqlResult<i64> {
+    conn.execute(
+        "INSERT INTO mp_match_history
+            (played_at, beatmap_md5, beatmap_name, win_condition, player_score, winner_name, results_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            rec.played_at,
+            rec.beatmap_md5,
+            rec.beatmap_name,
+            rec.win_condition as i32,
+            rec.player_score,
+            rec.winner_name,
+            rec.results_json,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn get_mp_match_history(conn: &Connection, limit: usize) -> SqlResult<Vec<MpMatchHistoryRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, played_at, beatmap_md5, beatmap_name, win_condition, player_score, winner_name, results_json
+         FROM mp_match_history ORDER BY played_at DESC, id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |row| {
+        Ok(MpMatchHistoryRecord {
+            id: row.get(0)?,
+            played_at: row.get(1)?,
+            beatmap_md5: row.get(2)?,
+            beatmap_name: row.get(3)?,
+            win_condition: row.get::<_, i32>(4)? as u8,
+            player_score: row.get(5)?,
+            winner_name: row.get(6)?,
+            results_json: row.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2348,5 +2518,71 @@ mod tests {
         let upgraded = get_beatmap_by_md5(&conn, "upgrade_map").unwrap().unwrap();
         assert_eq!(upgraded.title, "Complete Title");
         assert_eq!(upgraded.file_content.as_deref(), Some("osu file format v14"));
+    }
+
+    #[test]
+    fn test_mp_bot_presets_crud() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        let preset = MpBotPreset {
+            name: "StreamBot".to_string(),
+            source_type: "procedural".to_string(),
+            target_sr: 6.8,
+            acc_mean: 98.7,
+            consistency: 0.85,
+            choke: 0.12,
+            preferred_mods: 24,
+            can_fail: false,
+            mimic_userid: None,
+            country: 16,
+        };
+        save_bot_preset(&conn, &preset).unwrap();
+
+        let loaded = get_bot_preset(&conn, "streambot").unwrap().expect("preset found");
+        assert_eq!(loaded, preset);
+
+        let all = list_bot_presets(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "StreamBot");
+
+        assert!(delete_bot_preset(&conn, "STREAMBOT").unwrap());
+        assert!(!delete_bot_preset(&conn, "StreamBot").unwrap());
+        assert!(list_bot_presets(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_mp_match_history_insert_and_query() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        let r1 = MpMatchHistoryRecord {
+            id: 0,
+            played_at: 1000,
+            beatmap_md5: "md5_a".to_string(),
+            beatmap_name: "Artist - Song A [Hard]".to_string(),
+            win_condition: 0,
+            player_score: 1_200_000,
+            winner_name: "Host".to_string(),
+            results_json: r#"[{"name":"Host","score":1200000}]"#.to_string(),
+        };
+        let r2 = MpMatchHistoryRecord {
+            id: 0,
+            played_at: 2000,
+            beatmap_md5: "md5_b".to_string(),
+            beatmap_name: "Artist - Song B [Insane]".to_string(),
+            win_condition: 3,
+            player_score: 750_000,
+            winner_name: "Bot [5-digit]".to_string(),
+            results_json: r#"[{"name":"Bot [5-digit]","score":890000}]"#.to_string(),
+        };
+        let id1 = record_mp_match(&conn, &r1).unwrap();
+        let id2 = record_mp_match(&conn, &r2).unwrap();
+        assert!(id2 > id1);
+
+        let hist = get_mp_match_history(&conn, 10).unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].beatmap_md5, "md5_b");
+        assert_eq!(hist[1].beatmap_md5, "md5_a");
     }
 }

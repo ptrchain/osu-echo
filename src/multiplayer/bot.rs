@@ -10,6 +10,7 @@ pub struct SkillProfile {
     pub choke_tendency: f64,
     pub preferred_mods: u32,
     pub can_fail: bool,
+    pub adaptive: bool,
 }
 
 impl Default for SkillProfile {
@@ -21,6 +22,7 @@ impl Default for SkillProfile {
             choke_tendency: 0.25,
             preferred_mods: 0,
             can_fail: true,
+            adaptive: false,
         }
     }
 }
@@ -74,6 +76,7 @@ impl BotProfile {
                     choke_tendency: 0.35,
                     preferred_mods: 0,
                     can_fail: true,
+                    adaptive: false,
                 },
             ),
             "5digit" => (
@@ -87,6 +90,7 @@ impl BotProfile {
                     choke_tendency: 0.25,
                     preferred_mods: 0,
                     can_fail: true,
+                    adaptive: false,
                 },
             ),
             "4digit" => (
@@ -100,6 +104,7 @@ impl BotProfile {
                     choke_tendency: 0.18,
                     preferred_mods: 0,
                     can_fail: true,
+                    adaptive: false,
                 },
             ),
             "3digit" => (
@@ -113,6 +118,7 @@ impl BotProfile {
                     choke_tendency: 0.12,
                     preferred_mods: 0,
                     can_fail: true,
+                    adaptive: false,
                 },
             ),
             "2digit" => (
@@ -126,6 +132,7 @@ impl BotProfile {
                     choke_tendency: 0.08,
                     preferred_mods: 0,
                     can_fail: true,
+                    adaptive: false,
                 },
             ),
             "1digit" => (
@@ -139,6 +146,7 @@ impl BotProfile {
                     choke_tendency: 0.05,
                     preferred_mods: 0,
                     can_fail: true,
+                    adaptive: false,
                 },
             ),
             _ => return None,
@@ -183,6 +191,7 @@ impl BotProfile {
                 choke_tendency: 0.20,
                 preferred_mods: 0,
                 can_fail: true,
+                adaptive: true,
             }),
         }
     }
@@ -205,7 +214,7 @@ impl BotProfile {
         p.rank = self.rank;
         p.pp = self.pp;
         p.acc = self.acc;
-        p.action = 0;
+        p.action = 12;
         p
     }
 }

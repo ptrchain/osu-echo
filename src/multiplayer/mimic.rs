@@ -49,6 +49,7 @@ pub fn skill_from_resolved_player(p: &ResolvedPlayer) -> SkillProfile {
         choke_tendency,
         preferred_mods: 0,
         can_fail: true,
+        adaptive: false,
     }
 }
 

@@ -11,6 +11,22 @@ use tokio::sync::RwLock;
 
 const MAX_BOT_NAME_LEN: usize = 32;
 
+fn enqueue_room_refresh(
+    player: &mut crate::types::player::Player,
+    room: &crate::multiplayer::match_state::MatchRoom,
+    bots_to_announce: &[crate::types::player::Player],
+) {
+    if !bots_to_announce.is_empty() {
+        let ids: Vec<i32> = bots_to_announce.iter().map(|b| b.userid).collect();
+        player.queue.extend_from_slice(&packets::user_presence_bundle(&ids));
+        for bp in bots_to_announce {
+            player.queue.extend_from_slice(&packets::user_presence(bp));
+            player.queue.extend_from_slice(&packets::user_stats(bp));
+        }
+    }
+    player.queue.extend_from_slice(&packets::update_match(&room.to_wire(), true));
+}
+
 pub fn sanitize_bot_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -66,7 +82,7 @@ fn parse_freemod_arg(raw: &str) -> u32 {
 
 pub async fn handle_mp_command(state: Arc<RwLock<AppState>>, player_name: &str, target: &str, args: &[&str]) {
     if args.is_empty() || args[0].eq_ignore_ascii_case("help") {
-        let help = "MP Bot Commands: !mp addbot <6digit..1digit|rival|custom|username> [name] [sr=X] [acc=Y] [mods=+HD] [nofail] | !mp ghost <pb|score_id|file.osr> | !mp removebot <slot|name> | !mp clearbots | !mp botskill <slot> <sr> [acc] | !mp botmods <slot> <+HDHR|NM> | !mp team <slot> <red|blue> | !mp seed <u64> | !mp abort";
+        let help = "MP Bot Commands: !mp addbot <6digit..1digit|rival|custom|username> [name] [sr=X] [acc=Y] [mods=+HD] [nofail] | !mp ghost <pb|score_id|file.osr> | !mp preset <save|load|list|delete> | !mp autobalance | !mp removebot <slot|name> | !mp clearbots | !mp botskill <slot> <sr> [acc] | !mp botmods <slot> <+HDHR|NM> | !mp team <slot> <red|blue> | !mp seed <u64> | !mp abort";
         banchobot::reply(&state, target, help).await;
         return;
     }
@@ -86,6 +102,8 @@ pub async fn handle_mp_command(state: Arc<RwLock<AppState>>, player_name: &str, 
     match sub.as_str() {
         "addbot" => handle_addbot(state, player_name, target, sub_args).await,
         "ghost" => handle_ghost(state, player_name, target, sub_args).await,
+        "preset" => handle_preset(state, target, sub_args).await,
+        "autobalance" => handle_autobalance(state, target).await,
         "removebot" => handle_removebot(state, player_name, target, sub_args).await,
         "clearbots" => handle_clearbots(state, player_name, target).await,
         "botskill" => handle_botskill(state, target, sub_args).await,
@@ -212,6 +230,10 @@ async fn handle_addbot(state: Arc<RwLock<AppState>>, player_name: &str, target: 
             if let BotSource::Procedural(ref mut sk) | BotSource::MimicPlayer { fallback_skill: ref mut sk, .. } = profile.source {
                 sk.can_fail = false;
             }
+        } else if tok.eq_ignore_ascii_case("adaptive") {
+            if let BotSource::Procedural(ref mut sk) | BotSource::MimicPlayer { fallback_skill: ref mut sk, .. } = profile.source {
+                sk.adaptive = true;
+            }
         } else if !custom_name_set {
             profile.name = sanitize_bot_name(tok);
             custom_name_set = true;
@@ -231,11 +253,9 @@ async fn handle_addbot(state: Arc<RwLock<AppState>>, player_name: &str, target: 
 
     match room.add_bot(profile) {
         Ok(slot_idx) => {
-            let wire = room.to_wire();
+            let room_snapshot = room.clone();
             if let Some(ref mut p) = s.player {
-                p.queue.extend_from_slice(&packets::user_presence(&bp));
-                p.queue.extend_from_slice(&packets::user_stats(&bp));
-                p.queue.extend_from_slice(&packets::update_match(&wire, true));
+                enqueue_room_refresh(p, &room_snapshot, &[bp]);
             }
             drop(s);
             if is_mimic && beatmap_id > 0 {
@@ -322,11 +342,9 @@ async fn handle_ghost(state: Arc<RwLock<AppState>>, player_name: &str, target: &
 
     match room.add_bot(profile) {
         Ok(slot_idx) => {
-            let wire = room.to_wire();
+            let room_snapshot = room.clone();
             if let Some(ref mut p) = s.player {
-                p.queue.extend_from_slice(&packets::user_presence(&bp));
-                p.queue.extend_from_slice(&packets::user_stats(&bp));
-                p.queue.extend_from_slice(&packets::update_match(&wire, true));
+                enqueue_room_refresh(p, &room_snapshot, &[bp]);
             }
             drop(s);
             banchobot::reply(&state, target, &format!("Added {} ({}) to slot {}.", ghost_name, label, slot_idx + 1)).await;
@@ -334,6 +352,278 @@ async fn handle_ghost(state: Arc<RwLock<AppState>>, player_name: &str, target: &
         Err(msg) => {
             drop(s);
             banchobot::reply(&state, target, msg).await;
+        }
+    }
+}
+
+async fn handle_autobalance(state: Arc<RwLock<AppState>>, target: &str) {
+    let mut s = state.write().await;
+    let Some((player_pp, player_acc)) = s.player.as_ref().map(|p| (p.pp, p.acc)) else {
+        return;
+    };
+    let base_sr = crate::multiplayer::bot::infer_target_sr_from_pp(if player_pp > 0 { player_pp } else { 1_500 });
+    let base_acc = if player_acc > 0.0 { player_acc.clamp(75.0, 99.6) } else { 96.5 };
+
+    let Some(ref mut room) = s.active_match else {
+        return;
+    };
+    let mode = room.mode;
+
+    let bot_indices: Vec<usize> = room
+        .slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, sl)| {
+            let b = sl.bot.as_ref()?;
+            if matches!(b.profile.source, BotSource::Procedural(_) | BotSource::MimicPlayer { .. }) {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if bot_indices.is_empty() {
+        drop(s);
+        banchobot::reply(&state, target, "No procedural bots in the room to auto-balance.").await;
+        return;
+    }
+
+    let n = bot_indices.len();
+    let mut updated_players = Vec::with_capacity(n);
+    let mut min_sr = f64::MAX;
+    let mut max_sr = f64::MIN;
+
+    for (pos, &slot_idx) in bot_indices.iter().enumerate() {
+        let offset = if n == 1 {
+            0.0
+        } else {
+            -0.25 + 0.50 * (pos as f64 / (n - 1) as f64)
+        };
+        let target_sr = clamp_sr(base_sr + offset);
+        let target_acc = clamp_acc(base_acc + offset * 1.5);
+        min_sr = min_sr.min(target_sr);
+        max_sr = max_sr.max(target_sr);
+
+        if let Some(ref mut bot) = room.slots[slot_idx].bot {
+            match &mut bot.profile.source {
+                BotSource::Procedural(sk) | BotSource::MimicPlayer { fallback_skill: sk, .. } => {
+                    sk.target_sr = target_sr;
+                    sk.accuracy_mean = target_acc;
+                    sk.adaptive = true;
+                }
+                _ => {}
+            }
+            bot.profile.acc = target_acc;
+            updated_players.push(bot.profile.to_bancho_player(mode));
+        }
+    }
+
+    let room_snapshot = room.clone();
+    if let Some(ref mut p) = s.player {
+        enqueue_room_refresh(p, &room_snapshot, &updated_players);
+    }
+    drop(s);
+
+    banchobot::reply(
+        &state,
+        target,
+        &format!("Auto-balanced {} bot(s) around your skill ({:.2}* - {:.2}*, ~{:.1}% acc).", n, min_sr, max_sr, base_acc),
+    )
+    .await;
+}
+
+async fn handle_preset(state: Arc<RwLock<AppState>>, target: &str, args: &[&str]) {
+    if args.is_empty() {
+        banchobot::reply(&state, target, "Usage: !mp preset <save <slot> <name> | load <name> | list | delete <name>>").await;
+        return;
+    }
+
+    match args[0].to_ascii_lowercase().as_str() {
+        "list" => {
+            let presets = {
+                let s = state.read().await;
+                let db_conn = s.db.lock().await;
+                db::list_bot_presets(&db_conn).unwrap_or_default()
+            };
+            if presets.is_empty() {
+                banchobot::reply(&state, target, "No saved bot presets. Use !mp preset save <slot> <name>.").await;
+            } else {
+                let list: Vec<String> = presets
+                    .iter()
+                    .take(15)
+                    .map(|p| {
+                        let m = Mods::from_bits_truncate(p.preferred_mods).short_name();
+                        format!("{} ({:.1}*, {:.1}%, +{})", p.name, p.target_sr, p.acc_mean, m)
+                    })
+                    .collect();
+                banchobot::reply(&state, target, &format!("Saved presets: {}", list.join(" | "))).await;
+            }
+        }
+        "save" => {
+            if args.len() < 3 {
+                banchobot::reply(&state, target, "Usage: !mp preset save <slot> <name>").await;
+                return;
+            }
+            let idx = match parse_slot_1based(args[1]) {
+                Ok(i) => i,
+                Err(e) => {
+                    banchobot::reply(&state, target, e).await;
+                    return;
+                }
+            };
+            let preset_name = sanitize_bot_name(&args[2..].join(" "));
+
+            let preset_res = {
+                let s = state.read().await;
+                let Some(ref room) = s.active_match else {
+                    return;
+                };
+                if room.slots[idx].is_human() {
+                    Err("Cannot save the human player slot as a bot preset.".to_string())
+                } else if let Some(ref bot) = room.slots[idx].bot {
+                    let (source_type, sk, mimic_userid) = match &bot.profile.source {
+                        BotSource::Procedural(sk) => ("procedural".to_string(), sk.clone(), None),
+                        BotSource::MimicPlayer { osu_user_id, fallback_skill, .. } => {
+                            ("mimic".to_string(), fallback_skill.clone(), *osu_user_id)
+                        }
+                        _ => return banchobot::reply(&state, target, "Only procedural or mimic bots can be saved as presets.").await,
+                    };
+                    Ok(db::MpBotPreset {
+                        name: preset_name.clone(),
+                        source_type,
+                        target_sr: sk.target_sr,
+                        acc_mean: sk.accuracy_mean,
+                        consistency: sk.consistency,
+                        choke: sk.choke_tendency,
+                        preferred_mods: sk.preferred_mods,
+                        can_fail: sk.can_fail,
+                        mimic_userid,
+                        country: bot.profile.country,
+                    })
+                } else {
+                    Err(format!("Slot {} does not contain a bot.", idx + 1))
+                }
+            };
+
+            match preset_res {
+                Ok(preset) => {
+                    let save_ok = {
+                        let s = state.read().await;
+                        let db_conn = s.db.lock().await;
+                        db::save_bot_preset(&db_conn, &preset).is_ok()
+                    };
+                    if save_ok {
+                        banchobot::reply(&state, target, &format!("Saved bot preset '{}' ({:.1}*, {:.1}% acc).", preset.name, preset.target_sr, preset.acc_mean)).await;
+                    } else {
+                        banchobot::reply(&state, target, "Failed to save bot preset to database.").await;
+                    }
+                }
+                Err(e) => banchobot::reply(&state, target, &e).await,
+            }
+        }
+        "load" => {
+            if args.len() < 2 {
+                banchobot::reply(&state, target, "Usage: !mp preset load <name>").await;
+                return;
+            }
+            let query = args[1..].join(" ");
+            let preset_opt = {
+                let s = state.read().await;
+                let db_conn = s.db.lock().await;
+                db::get_bot_preset(&db_conn, query.trim()).ok().flatten()
+            };
+            let Some(preset) = preset_opt else {
+                banchobot::reply(&state, target, &format!("Bot preset '{}' not found.", query.trim())).await;
+                return;
+            };
+
+            let mut s = state.write().await;
+            let Some(player_uid) = s.player.as_ref().map(|p| p.userid) else {
+                return;
+            };
+            let Some(ref mut room) = s.active_match else {
+                return;
+            };
+
+            let skill = SkillProfile {
+                target_sr: clamp_sr(preset.target_sr),
+                accuracy_mean: clamp_acc(preset.acc_mean),
+                consistency: clamp_unit(preset.consistency),
+                choke_tendency: clamp_unit(preset.choke),
+                preferred_mods: sanitize_freemod_bits(preset.preferred_mods),
+                can_fail: preset.can_fail,
+                adaptive: false,
+            };
+            let synth_id = room.alloc_synthetic_bot_id();
+            let (uid, source) = if preset.source_type == "mimic" {
+                let real_uid = preset.mimic_userid;
+                (
+                    real_uid.unwrap_or(synth_id),
+                    BotSource::MimicPlayer {
+                        username: preset.name.clone(),
+                        osu_user_id: real_uid,
+                        fallback_skill: skill.clone(),
+                    },
+                )
+            } else {
+                (synth_id, BotSource::Procedural(skill.clone()))
+            };
+
+            let mut profile = BotProfile {
+                userid: uid,
+                name: preset.name.clone(),
+                country: preset.country,
+                rank: 25_000,
+                pp: ((skill.target_sr - 2.0).max(0.0) / 0.052).powf(2.02).round() as i32,
+                acc: skill.accuracy_mean,
+                source,
+            };
+            room.ensure_unique_bot_userid(
+                &mut profile,
+                &[player_uid, crate::handlers::cho::BANCHOBOT_ID, crate::handlers::cho::TILLERINO_ID],
+            );
+            let bp = profile.to_bancho_player(room.mode);
+
+            match room.add_bot(profile) {
+                Ok(slot_idx) => {
+                    let room_snapshot = room.clone();
+                    if let Some(ref mut p) = s.player {
+                        enqueue_room_refresh(p, &room_snapshot, &[bp]);
+                    }
+                    drop(s);
+                    banchobot::reply(
+                        &state,
+                        target,
+                        &format!("Loaded preset '{}' into slot {} ({:.1}*, {:.1}% acc).", preset.name, slot_idx + 1, skill.target_sr, skill.accuracy_mean),
+                    )
+                    .await;
+                }
+                Err(msg) => {
+                    drop(s);
+                    banchobot::reply(&state, target, msg).await;
+                }
+            }
+        }
+        "delete" => {
+            if args.len() < 2 {
+                banchobot::reply(&state, target, "Usage: !mp preset delete <name>").await;
+                return;
+            }
+            let query = args[1..].join(" ");
+            let deleted = {
+                let s = state.read().await;
+                let db_conn = s.db.lock().await;
+                db::delete_bot_preset(&db_conn, query.trim()).unwrap_or(false)
+            };
+            if deleted {
+                banchobot::reply(&state, target, &format!("Deleted bot preset '{}'.", query.trim())).await;
+            } else {
+                banchobot::reply(&state, target, &format!("Bot preset '{}' not found.", query.trim())).await;
+            }
+        }
+        _ => {
+            banchobot::reply(&state, target, "Usage: !mp preset <save <slot> <name> | load <name> | list | delete <name>>").await;
         }
     }
 }
@@ -469,7 +759,8 @@ async fn handle_botskill(state: Arc<RwLock<AppState>>, target: &str, args: &[&st
                     bot.profile.acc = acc;
                 }
                 let bp = bot.profile.to_bancho_player(mode);
-                Ok((bot.profile.name.clone(), new_sr, new_acc, bp))
+                let name = bot.profile.name.clone();
+                Ok((name, new_sr, new_acc, bp, room.clone()))
             } else {
                 Err("That bot is a ghost and does not use a procedural skill profile.".to_string())
             }
@@ -481,9 +772,9 @@ async fn handle_botskill(state: Arc<RwLock<AppState>>, target: &str, args: &[&st
     };
 
     match res {
-        Ok((name, new_sr, new_acc, bp)) => {
+        Ok((name, new_sr, new_acc, bp, room_snapshot)) => {
             if let Some(ref mut p) = s.player {
-                p.queue.extend_from_slice(&packets::user_stats(&bp));
+                enqueue_room_refresh(p, &room_snapshot, &[bp]);
             }
             drop(s);
             banchobot::reply(&state, target, &format!("Updated {} (slot {}): {:.1}*, {:.1}% acc.", name, idx + 1, new_sr, new_acc)).await;
@@ -780,5 +1071,42 @@ mod tests {
         assert_eq!(room.slots[0].status, SlotStatus::NotReady);
         let pkts = packets::split_packets(&s.player.as_ref().unwrap().queue);
         assert!(pkts.iter().any(|p| p.id == packets::PacketId::ChoMatchAbort as u16));
+    }
+
+    #[tokio::test]
+    async fn test_preset_save_load_delete_and_autobalance() {
+        let state = setup_room_state(true).await;
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["addbot", "custom", "Speedster", "sr=7.2", "acc=98.4", "mods=+HD"]).await;
+
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["preset", "save", "2", "MySpeed"]).await;
+        {
+            let s = state.read().await;
+            let db_conn = s.db.lock().await;
+            let saved = db::get_bot_preset(&db_conn, "MySpeed").unwrap().expect("preset saved");
+            assert!((saved.target_sr - 7.2).abs() < 1e-6);
+            assert!((saved.acc_mean - 98.4).abs() < 1e-6);
+            assert_eq!(saved.preferred_mods, Mods::HIDDEN.bits());
+        }
+
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["preset", "load", "MySpeed"]).await;
+        assert!(state.read().await.active_match.as_ref().unwrap().slots[2].is_bot());
+
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["autobalance"]).await;
+        {
+            let s = state.read().await;
+            let room = s.active_match.as_ref().unwrap();
+            let BotSource::Procedural(ref sk1) = room.slots[1].bot.as_ref().unwrap().profile.source else { panic!() };
+            let BotSource::Procedural(ref sk2) = room.slots[2].bot.as_ref().unwrap().profile.source else { panic!() };
+            assert!(sk2.target_sr > sk1.target_sr, "autobalance should spread bot SRs");
+            assert!((sk1.target_sr - 5.1).abs() < 0.5);
+            assert!((sk2.target_sr - 5.6).abs() < 0.5);
+        }
+
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["preset", "delete", "MySpeed"]).await;
+        {
+            let s = state.read().await;
+            let db_conn = s.db.lock().await;
+            assert!(db::get_bot_preset(&db_conn, "MySpeed").unwrap().is_none());
+        }
     }
 }
