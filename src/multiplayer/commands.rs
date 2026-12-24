@@ -82,8 +82,15 @@ fn parse_freemod_arg(raw: &str) -> u32 {
 
 pub async fn handle_mp_command(state: Arc<RwLock<AppState>>, player_name: &str, target: &str, args: &[&str]) {
     if args.is_empty() || args[0].eq_ignore_ascii_case("help") {
-        let help = "MP Bot Commands: !mp addbot <6digit..1digit|aim|stream|acc|hr|dt|rival|custom|username> [name] [sr=X] [acc=Y] [style=S] [mods=+HD] [nofail] [adaptive] | !mp fill <preset|rival|mixed> [count] | !mp ghost <pb|score_id|file.osr> | !mp preset <save|load|list|delete> | !mp autobalance | !mp removebot <slot|name> | !mp clearbots | !mp botskill <slot> <sr> [acc] | !mp botmods <slot> <+HDHR|NM> | !mp team <slot> <red|blue> | !mp seed <u64> | !mp abort";
-        banchobot::reply(&state, target, help).await;
+        let lines = [
+            "Bots: !mp addbot <5digit|rival|username> | !mp fill <preset|rival> [count] | !mp removebot <slot|name> | !mp clearbots",
+            "Maps: !mp rotate <on|off> [min-max] | !mp reroll [min-max] | !mp skiphost (or Transfer Host to a bot)",
+            "Tuning: !mp botskill <slot> <sr> [acc] | !mp botmods <slot> <+HDHR|NM> | !mp autobalance | !mp ghost <pb|score_id|file.osr>",
+            "Room: !mp status | !mp start | !mp host | !mp team <slot> <red|blue> | !mp preset <save|load|list|delete> | !mp abort",
+        ];
+        for line in lines {
+            banchobot::reply(&state, target, line).await;
+        }
         return;
     }
 
@@ -112,6 +119,12 @@ pub async fn handle_mp_command(state: Arc<RwLock<AppState>>, player_name: &str, 
         "team" => handle_team(state, target, sub_args).await,
         "seed" => handle_seed(state, target, sub_args).await,
         "abort" => handle_abort(state, target).await,
+        "rotate" | "hostrotate" => handle_rotate(state, target, sub_args).await,
+        "reroll" | "randommap" | "pickmap" => handle_reroll(state, target, sub_args).await,
+        "skiphost" | "nextturn" => handle_skiphost(state, target).await,
+        "host" | "takehost" => handle_takehost(state, target).await,
+        "start" => handle_start(state, player_name, target).await,
+        "status" | "info" => handle_status(state, target).await,
         _ => {
             banchobot::reply(&state, target, &format!("Unknown !mp subcommand '{}'. Type !mp help for usage.", sub)).await;
         }
@@ -123,7 +136,7 @@ async fn handle_addbot(state: Arc<RwLock<AppState>>, player_name: &str, target: 
         banchobot::reply(
             &state,
             target,
-            "Usage: !mp addbot <6digit..1digit|rival|custom|username> [name] [sr=X] [acc=Y] [mods=+HD] [nofail]",
+            "Usage: !mp addbot <6digit..1digit|aim|stream|acc|hr|dt|rival|username> [sr=5.5] [acc=98] [mods=+HD]",
         )
         .await;
         return;
@@ -754,12 +767,19 @@ async fn handle_removebot(state: Arc<RwLock<AppState>>, player_name: &str, targe
 
     let query = args.join(" ");
     let mut s = state.write().await;
+    let player_id = s.player.as_ref().map(|p| p.userid).unwrap_or(2);
+    let mut host_restored = false;
 
     let result: Result<(usize, BotProfile, packets::MatchWire), String> = if let Some(ref mut room) = s.active_match {
         if let Ok(idx) = parse_slot_1based(&query) {
             if room.slots[idx].is_human() {
                 Err("Cannot remove the human player slot.".to_string())
             } else if let Some(removed) = room.remove_bot_at(idx) {
+                if room.host_id == removed.userid {
+                    room.host_id = player_id;
+                    room.rotate_turn_slot = room.find_human_slot(player_id).unwrap_or(0);
+                    host_restored = true;
+                }
                 Ok((idx, removed, room.to_wire()))
             } else {
                 Err(format!("Slot {} does not contain a bot.", idx + 1))
@@ -772,6 +792,11 @@ async fn handle_removebot(state: Arc<RwLock<AppState>>, player_name: &str, targe
             });
             if let Some(idx) = found {
                 let removed = room.remove_bot_at(idx).unwrap();
+                if room.host_id == removed.userid {
+                    room.host_id = player_id;
+                    room.rotate_turn_slot = room.find_human_slot(player_id).unwrap_or(0);
+                    host_restored = true;
+                }
                 Ok((idx, removed, room.to_wire()))
             } else {
                 Err(format!("No bot found matching '{}'.", query))
@@ -785,6 +810,9 @@ async fn handle_removebot(state: Arc<RwLock<AppState>>, player_name: &str, targe
         Ok((idx, removed, wire)) => {
             if let Some(ref mut p) = s.player {
                 safe_logout_bots(p, &[removed.userid], &friend_ids);
+                if host_restored {
+                    p.queue.extend_from_slice(&packets::match_transfer_host());
+                }
                 p.queue.extend_from_slice(&packets::update_match(&wire, true));
             }
             drop(s);
@@ -805,16 +833,27 @@ async fn handle_clearbots(state: Arc<RwLock<AppState>>, player_name: &str, targe
     };
 
     let mut s = state.write().await;
+    let player_id = s.player.as_ref().map(|p| p.userid).unwrap_or(2);
     let outcome = s.active_match.as_mut().map(|room| {
         let removed = room.clear_bots();
         let ids: Vec<i32> = removed.iter().map(|b| b.userid).collect();
-        (ids, room.to_wire())
+        let host_restored = if ids.contains(&room.host_id) {
+            room.host_id = player_id;
+            room.rotate_turn_slot = room.find_human_slot(player_id).unwrap_or(0);
+            true
+        } else {
+            false
+        };
+        (ids, host_restored, room.to_wire())
     });
 
-    if let Some((removed_ids, wire)) = outcome {
+    if let Some((removed_ids, host_restored, wire)) = outcome {
         let count = removed_ids.len();
         if let Some(ref mut p) = s.player {
             safe_logout_bots(p, &removed_ids, &friend_ids);
+            if host_restored {
+                p.queue.extend_from_slice(&packets::match_transfer_host());
+            }
             p.queue.extend_from_slice(&packets::update_match(&wire, true));
         }
         drop(s);
@@ -1048,6 +1087,345 @@ async fn handle_abort(state: Arc<RwLock<AppState>>, target: &str) {
     }
 }
 
+fn parse_sr_range_args(args: &[&str]) -> Option<(f64, f64)> {
+    if args.is_empty() {
+        return None;
+    }
+    let first = args[0].trim();
+    if let Some((a, b)) = first.split_once('-') {
+        if let (Ok(lo), Ok(hi)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+            let c_lo = clamp_sr(lo);
+            let c_hi = clamp_sr(hi);
+            return Some((c_lo.min(c_hi), c_lo.max(c_hi)));
+        }
+    }
+    if args.len() >= 2 {
+        if let (Ok(lo), Ok(hi)) = (first.parse::<f64>(), args[1].trim().parse::<f64>()) {
+            let c_lo = clamp_sr(lo);
+            let c_hi = clamp_sr(hi);
+            return Some((c_lo.min(c_hi), c_lo.max(c_hi)));
+        }
+    }
+    if let Ok(center) = first.parse::<f64>() {
+        let c = clamp_sr(center);
+        return Some(((c - 0.5).max(0.5), (c + 0.5).min(15.0)));
+    }
+    None
+}
+
+fn approved_status_label(approved: i32) -> &'static str {
+    match approved {
+        1 => "Ranked",
+        2 => "Approved",
+        4 => "Loved",
+        _ => "Unranked",
+    }
+}
+
+/// Picks a random Ranked/Approved/Loved beatmap around `sr_override` (or the slot's skill range),
+/// updates the active `MatchRoom`, enqueues `ChoUpdateMatch`, triggers prefetch, and returns an announcement.
+pub async fn bot_pick_random_map(
+    state: &Arc<RwLock<AppState>>,
+    slot_idx: usize,
+    sr_override: Option<(f64, f64)>,
+) -> Result<String, String> {
+    let snapshot = {
+        let s = state.read().await;
+        let player_pp = s.player.as_ref().map(|p| p.pp).unwrap_or(0);
+        let room = s.active_match.as_ref().ok_or_else(|| "No active multiplayer room.".to_string())?;
+        if room.in_progress {
+            return Err("Cannot change beatmap while a match is in progress.".to_string());
+        }
+        let picker_name = room
+            .slots
+            .get(slot_idx)
+            .and_then(|sl| sl.bot.as_ref())
+            .map(|b| b.profile.name.clone())
+            .unwrap_or_else(|| "BanchoBot".to_string());
+        let (min_sr, max_sr) = sr_override.unwrap_or_else(|| room.effective_rotate_sr_range(slot_idx, player_pp));
+        (room.mode, room.beatmap_md5.clone(), picker_name, min_sr, max_sr)
+    };
+
+    let (mode, current_md5, picker_name, min_sr, max_sr) = snapshot;
+    let bmap_opt = {
+        let s = state.read().await;
+        let db_conn = s.db.lock().await;
+        db::get_random_ranked_or_loved_beatmap(&db_conn, mode, min_sr, max_sr, Some(&current_md5))
+            .map_err(|e| format!("Failed to query beatmaps: {}", e))?
+    };
+
+    let Some(bmap) = bmap_opt else {
+        return Err(format!(
+            "No Ranked/Loved beatmaps found in local DB for mode {} ({:.2}★–{:.2}★).",
+            mode, min_sr, max_sr
+        ));
+    };
+
+    let display_name = format!("{} - {} [{}]", bmap.artist, bmap.title, bmap.version);
+    let status_lbl = approved_status_label(bmap.approved);
+    let new_id = bmap.beatmap_id as i32;
+    let new_md5 = bmap.file_md5.clone();
+
+    let (wire_out, prefetch_mimic, prefetch_osu) = {
+        let mut s = state.write().await;
+        let wire = if let Some(ref mut room) = s.active_match {
+            if let Some(bot) = room.slots.get(slot_idx).and_then(|sl| sl.bot.as_ref()) {
+                room.host_id = bot.profile.userid;
+                room.rotate_turn_slot = slot_idx;
+            }
+            room.beatmap_id = new_id;
+            room.beatmap_md5 = new_md5.clone();
+            room.beatmap_name = display_name.clone();
+            for slot in &mut room.slots {
+                if slot.is_human() && slot.status == crate::multiplayer::match_state::SlotStatus::Ready {
+                    slot.status = crate::multiplayer::match_state::SlotStatus::NotReady;
+                }
+            }
+            room.set_all_bots_ready();
+            room.apply_freemod_constraints();
+            Some((room.to_wire(), room.mode))
+        } else {
+            None
+        };
+        if let (Some(ref mut p), Some((ref w, _))) = (&mut s.player, &wire) {
+            p.queue.extend_from_slice(&packets::update_match(w, true));
+        }
+        (
+            wire.is_some(),
+            (new_id > 0).then_some((new_id as i64, mode)),
+            (!new_md5.is_empty()).then_some((new_md5, new_id, display_name.clone())),
+        )
+    };
+
+    if !wire_out {
+        return Err("No active multiplayer room.".to_string());
+    }
+    if let Some((bmap_id, m)) = prefetch_mimic {
+        crate::multiplayer::mimic::spawn_prefetch_mimic_scores(state.clone(), bmap_id, m);
+    }
+    if let Some((md5, bmap_id, bmap_name)) = prefetch_osu {
+        crate::handlers::cho::spawn_prefetch_beatmap_osu(state.clone(), md5, bmap_id, bmap_name);
+    }
+
+    Ok(format!(
+        "{} picked: {} ({:.2}★ {})",
+        picker_name, display_name, bmap.difficultyrating, status_lbl
+    ))
+}
+
+async fn handle_rotate(state: Arc<RwLock<AppState>>, target: &str, args: &[&str]) {
+    if args.is_empty() || args[0].eq_ignore_ascii_case("status") {
+        let msg = {
+            let s = state.read().await;
+            let Some(room) = s.active_match.as_ref() else {
+                return;
+            };
+            let turn_name = room
+                .slots
+                .get(room.rotate_turn_slot)
+                .and_then(|sl| {
+                    if let Some(b) = &sl.bot {
+                        Some(b.profile.name.clone())
+                    } else if sl.is_human() {
+                        s.player.as_ref().map(|p| p.name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "Host".to_string());
+            let range_str = match room.rotate_sr_range {
+                Some((lo, hi)) => format!("{:.2}–{:.2}★", lo, hi),
+                None => "Auto (±0.5★)".to_string(),
+            };
+            format!(
+                "Host Rotate: {} | Turn: Slot {} ({}) | SR: {}",
+                if room.host_rotate { "ON" } else { "OFF" },
+                room.rotate_turn_slot + 1,
+                turn_name,
+                range_str
+            )
+        };
+        banchobot::reply(&state, target, &msg).await;
+        return;
+    }
+
+    let first = args[0].to_ascii_lowercase();
+    if first == "off" || first == "disable" {
+        let mut s = state.write().await;
+        if let Some(ref mut room) = s.active_match {
+            room.host_rotate = false;
+            room.rotate_sr_range = None;
+        }
+        drop(s);
+        banchobot::reply(&state, target, "Host Rotate disabled.").await;
+        return;
+    }
+
+    let sr_args = if first == "on" || first == "enable" { &args[1..] } else { args };
+    let parsed_range = parse_sr_range_args(sr_args);
+    if !sr_args.is_empty() && parsed_range.is_none() {
+        banchobot::reply(&state, target, "Usage: !mp rotate <on|off|status> [min-max | min max | center]").await;
+        return;
+    }
+
+    {
+        let mut s = state.write().await;
+        if let Some(ref mut room) = s.active_match {
+            room.host_rotate = true;
+            room.rotate_sr_range = parsed_range;
+            if !room.slots.get(room.rotate_turn_slot).is_some_and(|sl| sl.is_occupied()) {
+                room.rotate_turn_slot = 0;
+            }
+        }
+    }
+
+    let range_note = match parsed_range {
+        Some((lo, hi)) => format!("{:.2}–{:.2}★", lo, hi),
+        None => "auto SR (±0.5★)".to_string(),
+    };
+    banchobot::reply(
+        &state,
+        target,
+        &format!(
+            "Host Rotate ON ({}). Bots will pick Ranked/Loved maps on their turn (!mp reroll / !mp skiphost).",
+            range_note
+        ),
+    )
+    .await;
+}
+
+async fn handle_reroll(state: Arc<RwLock<AppState>>, target: &str, args: &[&str]) {
+    let sr_override = parse_sr_range_args(args);
+    if !args.is_empty() && sr_override.is_none() {
+        banchobot::reply(&state, target, "Usage: !mp reroll [min-max | min max | center]").await;
+        return;
+    }
+
+    let slot_idx = {
+        let s = state.read().await;
+        let Some(room) = s.active_match.as_ref() else {
+            return;
+        };
+        if room.slots.get(room.rotate_turn_slot).is_some_and(|sl| sl.is_bot()) {
+            room.rotate_turn_slot
+        } else {
+            room.slots.iter().position(|sl| sl.is_bot()).unwrap_or(0)
+        }
+    };
+
+    match bot_pick_random_map(&state, slot_idx, sr_override).await {
+        Ok(msg) => banchobot::reply(&state, target, &msg).await,
+        Err(err) => banchobot::reply(&state, target, &err).await,
+    }
+}
+
+async fn handle_skiphost(state: Arc<RwLock<AppState>>, target: &str) {
+    let (next_slot, is_bot, player_name) = {
+        let mut s = state.write().await;
+        let pname = s.player.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Player".to_string());
+        let pid = s.player.as_ref().map(|p| p.userid).unwrap_or(2);
+        let (next, is_bot, wire_opt) = if let Some(ref mut room) = s.active_match {
+            let next = room.advance_host_rotate();
+            if let Some(bot) = room.slots.get(next).and_then(|sl| sl.bot.as_ref()) {
+                room.host_id = bot.profile.userid;
+                (next, true, None)
+            } else {
+                room.host_id = pid;
+                (next, false, Some(room.to_wire()))
+            }
+        } else {
+            return;
+        };
+        if let (Some(ref mut p), Some(wire)) = (&mut s.player, wire_opt) {
+            p.queue.extend_from_slice(&packets::match_transfer_host());
+            p.queue.extend_from_slice(&packets::update_match(&wire, true));
+        }
+        (next, is_bot, pname)
+    };
+
+    if is_bot {
+        match bot_pick_random_map(&state, next_slot, None).await {
+            Ok(msg) => banchobot::reply(&state, target, &format!("[Host Rotate] {}", msg)).await,
+            Err(err) => banchobot::reply(&state, target, &format!("[Host Rotate] {}", err)).await,
+        }
+    } else {
+        banchobot::reply(&state, target, &format!("[Host Rotate] It's your turn to pick a map, {}!", player_name)).await;
+    }
+}
+
+async fn handle_takehost(state: Arc<RwLock<AppState>>, target: &str) {
+    let player_name = {
+        let mut s = state.write().await;
+        let pid = s.player.as_ref().map(|p| p.userid).unwrap_or(2);
+        let pname = s.player.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Player".to_string());
+        let wire_opt = s.active_match.as_mut().map(|room| {
+            room.host_id = pid;
+            room.rotate_turn_slot = room.find_human_slot(pid).unwrap_or(0);
+            room.to_wire()
+        });
+        if let (Some(ref mut p), Some(wire)) = (&mut s.player, wire_opt) {
+            p.queue.extend_from_slice(&packets::match_transfer_host());
+            p.queue.extend_from_slice(&packets::update_match(&wire, true));
+        }
+        pname
+    };
+    banchobot::reply(&state, target, &format!("Host returned to {}.", player_name)).await;
+}
+
+async fn handle_start(state: Arc<RwLock<AppState>>, player_name: &str, target: &str) {
+    let already_running = {
+        let s = state.read().await;
+        s.active_match.as_ref().is_some_and(|r| r.in_progress)
+    };
+    if already_running {
+        banchobot::reply(&state, target, "Match is already in progress.").await;
+        return;
+    }
+    crate::handlers::cho::start_active_match(&state, player_name).await;
+}
+
+async fn handle_status(state: Arc<RwLock<AppState>>, target: &str) {
+    let lines = {
+        let s = state.read().await;
+        let Some(room) = s.active_match.as_ref() else {
+            return;
+        };
+        let mut out = Vec::new();
+        let rot = if room.host_rotate {
+            match room.rotate_sr_range {
+                Some((lo, hi)) => format!("ON ({:.2}★–{:.2}★, turn slot {})", lo, hi, room.rotate_turn_slot + 1),
+                None => format!("ON (auto SR, turn slot {})", room.rotate_turn_slot + 1),
+            }
+        } else {
+            "OFF".to_string()
+        };
+        out.push(format!("Room: {} | Host Rotate: {}", room.name, rot));
+        for (i, slot) in room.slots.iter().enumerate() {
+            if let Some(bot) = &slot.bot {
+                let desc = match &bot.profile.source {
+                    BotSource::Procedural(sk) => {
+                        let adapt = if sk.adaptive { ", adaptive" } else { "" };
+                        format!("{:.1}★, {:.1}% acc, {}{}", sk.target_sr, sk.accuracy_mean, sk.playstyle.label(), adapt)
+                    }
+                    BotSource::MimicPlayer { fallback_skill, .. } => {
+                        format!("Mimic (~{:.1}★, {:.1}% acc)", fallback_skill.target_sr, fallback_skill.accuracy_mean)
+                    }
+                    BotSource::PersonalBest => "PB Ghost".to_string(),
+                    BotSource::ScoreGhost(_) => "Score Ghost".to_string(),
+                    BotSource::ReplayGhost { .. } => "Replay Ghost".to_string(),
+                };
+                let mods = Mods::from_bits_truncate(room.effective_mods_for_slot(i)).short_name();
+                let mod_tag = if mods.is_empty() { String::new() } else { format!(" +{}", mods) };
+                out.push(format!("Slot {}: {} ({}{})", i + 1, bot.profile.name, desc, mod_tag));
+            }
+        }
+        out
+    };
+    for line in lines {
+        banchobot::reply(&state, target, &line).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1245,5 +1623,61 @@ mod tests {
             let BotSource::Procedural(ref sk) = room.slots[5].bot.as_ref().unwrap().profile.source else { panic!() };
             assert_eq!(sk.playstyle, Playstyle::Stream);
         }
+    }
+
+    #[tokio::test]
+    async fn test_host_rotate_reroll_and_skiphost_commands() {
+        use crate::types::beatmap::Beatmap;
+
+        let state = setup_room_state(false).await;
+        {
+            let s = state.read().await;
+            let db_conn = s.db.lock().await;
+            for (md5, id, approved, sr) in [
+                ("unranked_1", 101, 0, 5.2),
+                ("ranked_1", 102, 1, 5.2),
+                ("loved_1", 103, 4, 5.4),
+            ] {
+                let mut b = Beatmap::blank();
+                b.file_md5 = md5.to_string();
+                b.beatmap_id = id;
+                b.approved = approved;
+                b.mode = 0;
+                b.difficultyrating = sr;
+                b.artist = "Camellia".to_string();
+                b.title = format!("Track {}", id);
+                b.version = "Expert".to_string();
+                db::insert_beatmap(&db_conn, &b).unwrap();
+            }
+        }
+
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["addbot", "5digit"]).await;
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["rotate", "on", "5.0-5.6"]).await;
+        {
+            let s = state.read().await;
+            let room = s.active_match.as_ref().unwrap();
+            assert!(room.host_rotate);
+            assert_eq!(room.rotate_sr_range, Some((5.0, 5.6)));
+        }
+
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["skiphost"]).await;
+        let first_md5 = {
+            let s = state.read().await;
+            let room = s.active_match.as_ref().unwrap();
+            assert_eq!(room.rotate_turn_slot, 1);
+            assert!(room.beatmap_md5 == "ranked_1" || room.beatmap_md5 == "loved_1");
+            room.beatmap_md5.clone()
+        };
+
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["reroll"]).await;
+        {
+            let s = state.read().await;
+            let room = s.active_match.as_ref().unwrap();
+            assert_ne!(room.beatmap_md5, first_md5);
+            assert!(room.beatmap_md5 == "ranked_1" || room.beatmap_md5 == "loved_1");
+        }
+
+        handle_mp_command(state.clone(), "Host", "#multiplayer", &["rotate", "off"]).await;
+        assert!(!state.read().await.active_match.as_ref().unwrap().host_rotate);
     }
 }

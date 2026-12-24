@@ -284,7 +284,7 @@ impl<'a> PacketReader<'a> {
             }
         }
 
-        let seed = self.read_i32()?;
+        let seed = self.read_i32().unwrap_or(0);
 
         Ok(MatchWire {
             match_id,
@@ -691,6 +691,11 @@ pub fn match_abort() -> Vec<u8> {
     write_packet(PacketId::ChoMatchAbort as u16, &[])
 }
 
+#[allow(dead_code)]
+pub fn match_transfer_host() -> Vec<u8> {
+    write_packet(PacketId::ChoMatchTransferHost as u16, &[])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,6 +862,13 @@ mod tests {
         assert_eq!(decoded.slot_mods[0], 8);
         assert_eq!(decoded.slot_mods[1], 16);
         assert_eq!(decoded.slot_mods[2], 24);
+
+        let mut no_seed = packets[0].payload.to_vec();
+        no_seed.truncate(no_seed.len() - 4);
+        let mut r2 = PacketReader::new(&no_seed);
+        let d2 = r2.read_match().unwrap();
+        assert_eq!(d2.name, m.name);
+        assert_eq!(d2.seed, 0);
     }
 
     #[test]

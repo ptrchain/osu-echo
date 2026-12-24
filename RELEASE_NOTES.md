@@ -1,3 +1,18 @@
+# osu-echo v1.2.0
+
+## Highlights & Improvements
+
+- **Simulated Multiplayer (Native osu!stable Bancho MP)**:
+  - Full native osu!stable Multiplayer Lobby and Match Room support over Bancho packets—create rooms, toggle FreeMod/Team VS/ScoreV2, switch slots/teams, and play live matches with zero client mods or overlays.
+  - **Beatmap-Aware 4-Mode Bot Simulator (`rosu-pp`)**: Simulates hits against actual `.osu` beatmap geometry across `osu!`, `taiko`, `catch`, and `mania` with slider-tick combo scaling, ScoreV1/ScoreV2/Mania scoring, Markov chain-miss momentum, smooth focus waves, HP drain/revive on MP fail, and timestamp-locked `ScoreFrame` sync.
+  - **Configurable Presets & Playstyle Archetypes**: Built-in rank tiers (`6digit`–`1digit`), adaptive `rival`, and playstyle specialists (`aim`, `stream`, `acc`, `hr`, `dt`), plus custom overrides (`sr=`, `acc=`, `consistency=`, `choke=`, `style=`, `mods=`, `nofail`, `adaptive`).
+  - **Real-Player Mimicry**: Summon bots mimicking real osu! players (`!mp addbot <username>`) with their real avatar, rank/PP, and background-prefetched map scores (with TTL caching and local friends lookup, zero API key required).
+  - **Personal Best & `.osr` Replay Ghosts**: Race your own Personal Best (`!mp ghost pb`), any local DB score (`!mp ghost <score_id>`), or a path-confined `.osr` replay (`!mp ghost <file.osr>`).
+  - **Room Management & Persistence**: `#multiplayer` commands including `!mp fill`, `!mp autobalance`, `!mp preset <save|load|list|delete>`, `!mp botskill`, `!mp botmods`, `!mp team`, `!mp seed`, `!mp abort`, SQLite persistence for saved presets and match history, and opt-in bot chat flavor (`mp_bot_chat_enabled`).
+  - **Test Coverage**: Expanded automated test suite to **190 passing tests**.
+
+---
+
 # osu-echo v1.1.0
 
 ## Highlights & Improvements

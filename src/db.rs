@@ -1150,6 +1150,52 @@ pub fn get_candidate_beatmaps(conn: &Connection, mode: i32) -> SqlResult<Vec<Bea
     Ok(maps)
 }
 
+/// Picks a random Ranked (1), Approved (2), or Loved (4) beatmap in `mode` within `[min_sr, max_sr]`.
+/// Falls back to widening the SR window by ±1.0★, then any Ranked/Approved/Loved map in `mode` if needed.
+pub fn get_random_ranked_or_loved_beatmap(
+    conn: &Connection,
+    mode: u8,
+    min_sr: f64,
+    max_sr: f64,
+    exclude_md5: Option<&str>,
+) -> SqlResult<Option<Beatmap>> {
+    let lo = min_sr.min(max_sr);
+    let hi = min_sr.max(max_sr);
+    let excl = exclude_md5.unwrap_or("");
+
+    let query_range = |c: &Connection, r_lo: f64, r_hi: f64, skip_md5: &str| -> SqlResult<Option<Beatmap>> {
+        let mut stmt = c.prepare(
+            "SELECT * FROM beatmaps
+             WHERE approved IN (1, 2, 4)
+               AND mode = ?1
+               AND difficultyrating >= ?2
+               AND difficultyrating <= ?3
+               AND (?4 = '' OR file_md5 != ?4)
+             ORDER BY RANDOM()
+             LIMIT 1",
+        )?;
+        match stmt.query_row(params![mode as i32, r_lo, r_hi, skip_md5], |row| Ok(row_to_beatmap(row))) {
+            Ok(b) => Ok(Some(b)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+
+    if let Some(b) = query_range(conn, lo, hi, excl)? {
+        return Ok(Some(b));
+    }
+    if let Some(b) = query_range(conn, (lo - 1.0).max(0.0), hi + 1.0, excl)? {
+        return Ok(Some(b));
+    }
+    if let Some(b) = query_range(conn, 0.0, 100.0, excl)? {
+        return Ok(Some(b));
+    }
+    if !excl.is_empty() {
+        return query_range(conn, 0.0, 100.0, "");
+    }
+    Ok(None)
+}
+
 pub fn insert_beatmap(conn: &Connection, bmap: &Beatmap) -> SqlResult<()> {
     conn.execute(
         "INSERT OR REPLACE INTO beatmaps (
@@ -2584,5 +2630,37 @@ mod tests {
         assert_eq!(hist.len(), 2);
         assert_eq!(hist[0].beatmap_md5, "md5_b");
         assert_eq!(hist[1].beatmap_md5, "md5_a");
+    }
+
+    #[test]
+    fn test_get_random_ranked_or_loved_beatmap() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        let make_map = |md5: &str, id: i64, approved: i32, mode: i32, sr: f64| {
+            let mut b = Beatmap::blank();
+            b.file_md5 = md5.to_string();
+            b.beatmap_id = id;
+            b.approved = approved;
+            b.mode = mode;
+            b.difficultyrating = sr;
+            b.artist = "Artist".to_string();
+            b.title = format!("Title {}", md5);
+            b.version = "Insane".to_string();
+            b
+        };
+
+        insert_beatmap(&conn, &make_map("unranked", 1, 0, 0, 5.2)).unwrap();
+        insert_beatmap(&conn, &make_map("ranked_5", 2, 1, 0, 5.3)).unwrap();
+        insert_beatmap(&conn, &make_map("loved_5", 3, 4, 0, 5.4)).unwrap();
+        insert_beatmap(&conn, &make_map("taiko_5", 4, 1, 1, 5.3)).unwrap();
+
+        let picked = get_random_ranked_or_loved_beatmap(&conn, 0, 5.0, 5.6, Some("ranked_5")).unwrap().unwrap();
+        assert_eq!(picked.file_md5, "loved_5");
+
+        let taiko = get_random_ranked_or_loved_beatmap(&conn, 1, 5.0, 5.6, None).unwrap().unwrap();
+        assert_eq!(taiko.file_md5, "taiko_5");
+
+        assert!(get_random_ranked_or_loved_beatmap(&conn, 3, 4.0, 6.0, None).unwrap().is_none());
     }
 }

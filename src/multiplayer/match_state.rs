@@ -1,4 +1,4 @@
-use crate::multiplayer::bot::{combine_effective_mods, sanitize_freemod_bits, BotProfile};
+use crate::multiplayer::bot::{combine_effective_mods, infer_target_sr_from_pp, sanitize_freemod_bits, BotProfile, BotSource};
 use crate::multiplayer::SYNTHETIC_BOT_ID_BASE;
 use crate::packets::{MatchWire, ScoreFrame, MATCH_SLOT_HAS_PLAYER};
 
@@ -182,6 +182,9 @@ pub struct MatchRoom {
     pub seed: i32,
     pub rng_seed_override: Option<u64>,
     pub run_nonce: u64,
+    pub host_rotate: bool,
+    pub rotate_turn_slot: usize,
+    pub rotate_sr_range: Option<(f64, f64)>,
     pub human_last_frame: Option<ScoreFrame>,
     pub human_failed: bool,
     pub next_bot_id: i32,
@@ -225,6 +228,9 @@ impl MatchRoom {
             seed: wire.seed,
             rng_seed_override: None,
             run_nonce: 0,
+            host_rotate: false,
+            rotate_turn_slot: 0,
+            rotate_sr_range: None,
             human_last_frame: None,
             human_failed: false,
             next_bot_id: SYNTHETIC_BOT_ID_BASE + 1,
@@ -410,6 +416,39 @@ impl MatchRoom {
         let slot_mods = self.slots.get(slot_idx).map(|s| s.mods).unwrap_or(0);
         combine_effective_mods(self.mods, slot_mods, self.freemods)
     }
+
+    /// Advances `rotate_turn_slot` to the next occupied slot in 0..16, wrapping around.
+    pub fn advance_host_rotate(&mut self) -> usize {
+        for offset in 1..=16 {
+            let idx = (self.rotate_turn_slot + offset) % 16;
+            if self.slots[idx].is_occupied() {
+                self.rotate_turn_slot = idx;
+                return idx;
+            }
+        }
+        self.rotate_turn_slot = 0;
+        0
+    }
+
+    /// Computes the `(min_sr, max_sr)` range for a slot's random map pick.
+    /// Uses `rotate_sr_range` if set, otherwise centers ±0.5★ around the bot's target SR (or player's inferred SR).
+    pub fn effective_rotate_sr_range(&self, slot_idx: usize, player_pp: i32) -> (f64, f64) {
+        if let Some((lo, hi)) = self.rotate_sr_range {
+            return (lo.min(hi).max(0.5), lo.max(hi).min(15.0));
+        }
+        let center = if let Some(bot) = self.slots.get(slot_idx).and_then(|s| s.bot.as_ref()) {
+            match &bot.profile.source {
+                BotSource::Procedural(sk) => sk.target_sr,
+                BotSource::MimicPlayer { fallback_skill, .. } => fallback_skill.target_sr,
+                BotSource::PersonalBest | BotSource::ScoreGhost(_) | BotSource::ReplayGhost { .. } => {
+                    infer_target_sr_from_pp(player_pp)
+                }
+            }
+        } else {
+            infer_target_sr_from_pp(player_pp)
+        };
+        ((center - 0.5).max(0.5), (center + 0.5).min(15.0))
+    }
 }
 
 #[cfg(test)]
@@ -560,5 +599,31 @@ mod tests {
         assert_eq!(room.slots[s2].user_id, 7562902);
         assert_ne!(room.slots[s3].user_id, 7562902);
         assert!(is_synthetic_bot_id(room.slots[s3].user_id));
+    }
+
+    #[test]
+    fn test_host_rotate_advances_and_sr_range() {
+        let mut room = make_room(false, TeamType::HeadToHead);
+        let b1_id = room.alloc_synthetic_bot_id();
+        let b1 = BotProfile::from_preset("5digit", b1_id).unwrap(); // 5.3 SR
+        let s1 = room.add_bot(b1).unwrap();
+        let b2_id = room.alloc_synthetic_bot_id();
+        let b2 = BotProfile::from_preset("3digit", b2_id).unwrap(); // 7.6 SR
+        let s2 = room.add_bot(b2).unwrap();
+
+        room.host_rotate = true;
+        assert_eq!(room.rotate_turn_slot, 0);
+        assert_eq!(room.advance_host_rotate(), s1);
+        let (lo1, hi1) = room.effective_rotate_sr_range(s1, 1000);
+        assert!((lo1 - 4.8).abs() < 1e-6 && (hi1 - 5.8).abs() < 1e-6);
+
+        assert_eq!(room.advance_host_rotate(), s2);
+        let (lo2, hi2) = room.effective_rotate_sr_range(s2, 1000);
+        assert!((lo2 - 7.1).abs() < 1e-6 && (hi2 - 8.1).abs() < 1e-6);
+
+        assert_eq!(room.advance_host_rotate(), 0);
+
+        room.rotate_sr_range = Some((4.0, 5.0));
+        assert_eq!(room.effective_rotate_sr_range(s2, 1000), (4.0, 5.0));
     }
 }
