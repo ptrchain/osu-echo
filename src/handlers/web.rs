@@ -353,6 +353,7 @@ async fn leaderboard(state: Arc<RwLock<AppState>>, params: &std::collections::Ha
     }
 
     let is_global = rank_type == LeaderboardTypes::Top || rank_type == LeaderboardTypes::Mods || rank_type == LeaderboardTypes::Country;
+    let mut global_pps: Vec<f64> = Vec::new();
 
     if is_global {
         let api_key_opt = config.osu_api_key.clone();
@@ -389,6 +390,8 @@ async fn leaderboard(state: Arc<RwLock<AppState>>, params: &std::collections::Ha
         };
 
         if let Some(mut b_scores) = bancho_scores {
+            b_scores.retain(|sc| !sc.username.trim().is_empty());
+
             if pp_leaderboard || current_mode.is_some() {
                 if let Some(content) = utils::get_or_fetch_beatmap_content(&http, &db, &config, &bmap).await {
                     if let Ok(parsed_map) = rosu_pp::Beatmap::from_bytes(content.as_bytes()) {
@@ -403,6 +406,7 @@ async fn leaderboard(state: Arc<RwLock<AppState>>, params: &std::collections::Ha
             }
 
             for sc in b_scores {
+                global_pps.push(sc.pp.unwrap_or(0.0));
                 lb.scores.push(sc.as_leaderboard_entry(pp_leaderboard || current_mode.is_some()));
             }
         }
@@ -548,8 +552,29 @@ async fn leaderboard(state: Arc<RwLock<AppState>>, params: &std::collections::Ha
         let entry_for_list = if pp_leaderboard || current_mode.is_some() { personal_entry } else { best.as_leaderboard_entry(false, false, current_mode) };
 
         if is_global {
-            lb.scores.push(entry_for_list);
-            lb.scores.sort_by_key(|a| std::cmp::Reverse(a.score));
+            if !player_name.is_empty() {
+                let mut idx = 0;
+                while idx < lb.scores.len() {
+                    if lb.scores[idx].username.eq_ignore_ascii_case(&player_name) {
+                        lb.scores.remove(idx);
+                        if idx < global_pps.len() {
+                            global_pps.remove(idx);
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+
+            if pp_leaderboard || current_mode.is_some() {
+                let best_pp = best.pp.unwrap_or(0.0);
+                let insert_pos = global_pps.iter().position(|&pp| best_pp > pp).unwrap_or(lb.scores.len());
+                global_pps.insert(insert_pos, best_pp);
+                lb.scores.insert(insert_pos, entry_for_list);
+            } else {
+                lb.scores.push(entry_for_list);
+                lb.scores.sort_by_key(|a| std::cmp::Reverse(a.score));
+            }
 
             if let Some(pos) = lb.scores.iter().position(|s| s.score_id == lb.personal_score.as_ref().unwrap().score_id && s.username == player_name) {
                 if pos >= 100 {
@@ -1812,5 +1837,91 @@ mod tests {
         // Leaderboard score line should contain total score (12345678), NOT PP!
         assert!(lb_line.contains("|12345678|"), "Leaderboard list entry must display score, NOT PP: got {}", lb_line);
         assert!(!lb_line.contains("|450|"), "Leaderboard list entry must NOT leak show_pp_pb: got {}", lb_line);
+    }
+
+    #[tokio::test]
+    async fn test_leaderboard_pp_global_dedup_empty_and_f64_sort() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        db::ensure_profile(&conn, "MainPlayer").unwrap();
+
+        let mut bmap = crate::types::beatmap::Beatmap::blank();
+        bmap.beatmap_id = 5555;
+        bmap.beatmapset_id = 8888;
+        bmap.approved = 1;
+        bmap.file_md5 = "pp_global_md5".to_string();
+        db::insert_beatmap(&conn, &bmap).unwrap();
+
+        let local_score = Score {
+            mode: 0,
+            md5: "pp_global_md5".to_string(),
+            name: "MainPlayer".to_string(),
+            n300: 300,
+            score: 1_000_000,
+            max_combo: 500,
+            perfect: true,
+            time: 1700000000,
+            acc: Some(99.0),
+            pp: Some(450.8),
+            scoreid: Some(101),
+            ..Score::blank()
+        };
+        db::insert_score(&conn, &local_score, "ranked").unwrap();
+
+        let config = crate::types::config::Config { pp_leaderboard: true, osu_api_key: Some("dummy".to_string()), ..Default::default() };
+        let mut app_state = AppState::new(conn, config);
+        app_state.player = Some(crate::types::player::Player::new("MainPlayer".to_string()));
+
+        let make_bancho = |id: &str, name: &str, pp: &str| {
+            crate::types::score::BanchoScore::from_json(&serde_json::json!({
+                "score_id": id,
+                "username": name,
+                "score": "9999999",
+                "maxcombo": "500",
+                "count50": "0",
+                "count100": "0",
+                "count300": "300",
+                "countmiss": "0",
+                "countkatu": "0",
+                "countgeki": "0",
+                "perfect": "1",
+                "enabled_mods": "0",
+                "user_id": id,
+                "date": "2024-01-01 00:00:00",
+                "replay_available": "1",
+                "pp": pp
+            }))
+            .unwrap()
+        };
+
+        app_state.bancho_score_cache.insert(
+            (5555, 0, None, 50),
+            (
+                std::time::Instant::now(),
+                vec![
+                    make_bancho("1", "TopPlayer", "500.0"),
+                    make_bancho("2", "", "600.0"),
+                    make_bancho("3", "MainPlayer", "480.0"),
+                    make_bancho("4", "CloseRival", "450.6"),
+                ],
+            ),
+        );
+
+        let shared_state = Arc::new(RwLock::new(app_state));
+        let mut params = std::collections::HashMap::new();
+        params.insert("c".to_string(), "pp_global_md5".to_string());
+        params.insert("m".to_string(), "0".to_string());
+        params.insert("v".to_string(), "1".to_string());
+
+        let headers = hyper::HeaderMap::new();
+        let resp = handle(shared_state, "/osu-osz2-getscores.php", &params, &hyper::Method::GET, &headers, &[]).await;
+        let body_str = String::from_utf8(resp.body).unwrap();
+        let lines: Vec<&str> = body_str.lines().collect();
+
+        assert_eq!(lines[0], "2|false|5555|8888|3");
+        assert!(lines[4].contains("|MainPlayer|451|") && lines[4].contains("|2|"), "PB line should be #2: {}", lines[4]);
+        assert!(lines[5].contains("|TopPlayer|500|") && lines[5].contains("|1|"), "Rank 1 should be TopPlayer: {}", lines[5]);
+        assert!(lines[6].contains("|MainPlayer|451|") && lines[6].contains("|2|"), "Rank 2 should be MainPlayer: {}", lines[6]);
+        assert!(lines[7].contains("|CloseRival|451|") && lines[7].contains("|3|"), "Rank 3 should be CloseRival: {}", lines[7]);
     }
 }

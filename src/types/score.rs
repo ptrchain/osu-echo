@@ -160,7 +160,7 @@ impl Score {
 
         let pp_checks = pp_leaderboard || mode.is_some() || show_pp_pb;
 
-        let score_val = if pp_checks { self.pp.unwrap_or(0.0) as i64 } else { self.score };
+        let score_val = if pp_checks { format!("{:.0}", self.pp.unwrap_or(0.0)).parse().unwrap_or(0) } else { self.score };
 
         LeaderboardEntry {
             score_id: sid,
@@ -284,7 +284,8 @@ impl BanchoScore {
     pub fn as_leaderboard_entry(&self, pp_leaderboard: bool) -> LeaderboardEntry {
         let score_val = match (pp_leaderboard, self.pp) {
             (true, Some(pp)) => format!("{:.0}", pp),
-            _ => self.score.clone(),
+            (true, None) => "0".to_string(),
+            (false, _) => self.score.clone(),
         };
 
         LeaderboardEntry {
@@ -390,6 +391,10 @@ mod tests {
         assert_eq!(s2.score_id, "9999");
         assert_eq!(s2.username, "Mrekk");
         assert_eq!(s2.score, "1000000");
+        assert_eq!(s2.as_leaderboard_entry(true).score, 0);
+
+        let local = Score { pp: Some(450.8), ..Score::blank() };
+        assert_eq!(local.as_leaderboard_entry(true, false, None).score, 451);
     }
 
     #[test]
